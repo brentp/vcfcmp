@@ -798,41 +798,37 @@ impl JointSearch<'_> {
 /// Largest reference padding used when measuring how far an indel can slide in a repeat.
 const MAX_FLEX_PAD: u64 = 16_384;
 
-/// Reference interval an indel can slide across without changing the haplotype it produces
-/// (e.g. the whole repeat for an indel inside an STR), padded by one anchor base on each side.
-/// Non-indels return their own span. Clustering on this interval keeps differently placed
-/// copies of the same indel in a long repeat in one cluster, however far apart they are.
-pub(crate) fn flex_span(
+/// Slide a pure deletion or pure insertion across identical repeat context in `reader`.
+/// Returns `(lo, hi, ref_matches)` where `[lo, hi)` is the full slide interval and `ref_matches`
+/// indicates whether `key.ref_allele` matched the FASTA sequence.
+fn slide_indel(
     reader: &faidx::Reader,
     chrom: &str,
     seq_len: u64,
     key: &VariantKey,
-) -> (u64, u64) {
-    let span = key.span();
-    if is_symbolic(&key.alt_allele) {
-        return span;
-    }
-    let (e_start, e_end, repl) = key.minimal_edit();
-    let is_del = repl.is_empty() && e_end > e_start;
-    let is_ins = e_start == e_end && !repl.is_empty();
-    if !is_del && !is_ins {
-        return span;
-    }
+    e_start: u64,
+    e_end: u64,
+    repl: &[u8],
+) -> Option<(u64, u64, bool)> {
+    let is_del = repl.is_empty();
+    let (key_s, key_e) = key.span();
     let mut pad: u64 = 256;
     loop {
-        let win_start = e_start.saturating_sub(pad);
-        let win_end = (e_end + pad).min(seq_len);
-        if win_end <= win_start || e_end > win_end {
-            return span;
+        let win_start = e_start.min(key_s).saturating_sub(pad);
+        let win_end = e_end.max(key_e).saturating_add(pad).min(seq_len);
+        if win_end <= win_start || e_end > win_end || key_e > win_end {
+            return None;
         }
         // Safe: callers verified `chrom` is in the FASTA and the window lies within `seq_len`.
-        let Ok(raw) = reader.fetch_seq(chrom, win_start as usize, (win_end - 1) as usize) else {
-            return span;
-        };
+        let raw = reader
+            .fetch_seq(chrom, win_start as usize, (win_end - 1) as usize)
+            .ok()?;
         if raw.len() as u64 != win_end - win_start {
-            return span;
+            return None;
         }
         let r: Vec<u8> = raw.iter().map(u8::to_ascii_uppercase).collect();
+        let ref_ok = &r[(key_s - win_start) as usize..(key_e - win_start) as usize]
+            == key.ref_allele.as_bytes();
         let at = |p: u64| r[(p - win_start) as usize];
         let (lo, hi) = if is_del {
             // Deleting [s, e) equals deleting [s+1, e+1) iff ref[s] == ref[e].
@@ -869,13 +865,39 @@ pub(crate) fn flex_span(
             pad *= 4;
             continue;
         }
-        return (lo.saturating_sub(1).min(span.0), (hi + 1).min(seq_len).max(span.1));
+        return Some((lo, hi, ref_ok));
+    }
+}
+
+/// Reference interval an indel can slide across without changing the haplotype it produces
+/// (e.g. the whole repeat for an indel inside an STR), padded by one anchor base on each side.
+/// Non-indels return their own span. Clustering on this interval keeps differently placed
+/// copies of the same indel in a long repeat in one cluster, however far apart they are.
+pub(crate) fn flex_span(
+    reader: &faidx::Reader,
+    chrom: &str,
+    seq_len: u64,
+    key: &VariantKey,
+) -> (u64, u64) {
+    let span = key.span();
+    if is_symbolic(&key.alt_allele) {
+        return span;
+    }
+    let (e_start, e_end, repl) = key.minimal_edit();
+    let is_pure_indel =
+        (repl.is_empty() && e_end > e_start) || (e_start == e_end && !repl.is_empty());
+    if !is_pure_indel {
+        return span;
+    }
+    match slide_indel(reader, chrom, seq_len, key, e_start, e_end, repl) {
+        Some((lo, hi, _)) => (lo.saturating_sub(1).min(span.0), (hi + 1).min(seq_len).max(span.1)),
+        None => span,
     }
 }
 
 /// Canonical (maximally left-shifted) minimal edit `(start, end, repl)` for a single variant.
 /// Two non-symbolic single variants produce the exact same mutated haplotype on the reference
-/// iff they have the same canonical edit. Returns `None` for symbolic alleles, no-op alleles,
+/// iff they have the same canonical edit. Returns `None` for symbolic/no-op alleles,
 /// out-of-bounds keys, or when an indel's REF does not match the FASTA sequence.
 pub(crate) fn canonical_edit(
     reader: &faidx::Reader,
@@ -890,61 +912,18 @@ pub(crate) fn canonical_edit(
     let is_del = repl.is_empty() && e_end > e_start;
     let is_ins = e_start == e_end && !repl.is_empty();
     if !is_del && !is_ins {
-        if e_start == e_end && repl.is_empty() {
-            return None;
-        }
-        return Some((e_start, e_end, repl.to_vec()));
+        return (e_start != e_end || !repl.is_empty()).then(|| (e_start, e_end, repl.to_vec()));
     }
-    let (key_s, key_e) = key.span();
-    if key_e > seq_len || e_end > seq_len {
+    let (lo, _, ref_ok) = slide_indel(reader, chrom, seq_len, key, e_start, e_end, repl)?;
+    if !ref_ok {
         return None;
     }
-    let mut pad: u64 = 256;
-    loop {
-        let win_start = e_start.min(key_s).saturating_sub(pad);
-        let win_end = e_end.max(key_e).min(seq_len);
-        if win_end <= win_start || key_e > win_end || e_end > win_end {
-            return None;
-        }
-        // Safe: callers verified `chrom` is in the FASTA and the window lies within `seq_len`.
-        let Ok(raw) = reader.fetch_seq(chrom, win_start as usize, (win_end - 1) as usize) else {
-            return None;
-        };
-        if raw.len() as u64 != win_end - win_start {
-            return None;
-        }
-        let r: Vec<u8> = raw.iter().map(u8::to_ascii_uppercase).collect();
-        let expected_ref = &r[(key_s - win_start) as usize..(key_e - win_start) as usize];
-        if expected_ref != key.ref_allele.as_bytes() {
-            return None;
-        }
-        let at = |p: u64| r[(p - win_start) as usize];
-        if is_del {
-            let (mut s, mut e) = (e_start, e_end);
-            while s > win_start && at(s - 1) == at(e - 1) {
-                s -= 1;
-                e -= 1;
-            }
-            if s == win_start && win_start > 0 && pad < MAX_FLEX_PAD {
-                pad *= 4;
-                continue;
-            }
-            return Some((s, e, Vec::new()));
-        } else {
-            let mut ins = repl.to_vec();
-            let n = ins.len();
-            let (mut i, mut k) = (e_start, 0usize);
-            while i > win_start && at(i - 1) == ins[n - 1 - (k % n)] {
-                i -= 1;
-                k += 1;
-            }
-            if i == win_start && win_start > 0 && pad < MAX_FLEX_PAD {
-                pad *= 4;
-                continue;
-            }
-            ins.rotate_right(k % n);
-            return Some((i, i, ins));
-        }
+    if is_del {
+        Some((lo, lo + (e_end - e_start), Vec::new()))
+    } else {
+        let mut ins = repl.to_vec();
+        ins.rotate_right(((e_start - lo) as usize) % repl.len());
+        Some((lo, lo, ins))
     }
 }
 

@@ -453,7 +453,7 @@ pub fn compare_contig(
     let b_idx = IntervalIndex::build(b_map);
 
     let contig_start = result.discordant.len();
-    let mut shared_pass: HashMap<VariantKey, GenotypeClass> = HashMap::new();
+    let mut shared_pass: HashSet<VariantKey> = HashSet::new();
 
     let mut all_keys: BTreeSet<&VariantKey> = BTreeSet::new();
     all_keys.extend(a_map.keys());
@@ -493,7 +493,7 @@ pub fn compare_contig(
             if let Some(is_ti) = key.is_transition() {
                 result.exact_shared_titv.add(is_ti);
             }
-            shared_pass.insert(key.clone(), opt_a.expect("shared_pass has A").gt.clone());
+            shared_pass.insert(key.clone());
             continue;
         }
 
@@ -543,79 +543,50 @@ pub fn compare_contig(
         return;
     }
 
-    let has_fasta_contig = fasta_contigs.contains(chrom);
-    let seq_len = if has_fasta_contig {
-        fa_reader.fetch_seq_len(chrom)
-    } else {
-        0
-    };
+    let ctx = fasta_contigs.contains(chrom).then(|| ContigFasta {
+        chrom,
+        reader: fa_reader,
+        fasta_contigs,
+        seq_len: fa_reader.fetch_seq_len(chrom),
+    });
     let mut removed = vec![false; result.discordant.len() - contig_start];
 
-    // Phase 2: Before haplotype reconciliation, remove any unshared rows on A or B that are
-    // alternate/duplicate representations of already exact-matched `SharedPass` variants on the
-    // same contig. This ensures a variant represented twice in one VCF (or both) is not counted
-    // as both a TP and an FP/FN (or double-counted as two TPs).
-    if has_fasta_contig && !shared_pass.is_empty() {
-        let a_only: Vec<usize> = (0..removed.len())
-            .filter(|&i| {
-                matches!(
-                    result.discordant[contig_start + i].category,
-                    Category::AOnlyPass | Category::AOnlyFilt
-                )
-            })
-            .collect();
-        result.dedup_alt_reps.a += dedup_against_matched(
-            chrom,
-            fa_reader,
-            fasta_contigs,
-            seq_len,
-            &result.discordant[contig_start..],
-            &mut removed,
-            &a_only,
-            &a_idx,
-            &shared_pass,
-            true,
-        );
-
-        let b_only: Vec<usize> = (0..removed.len())
-            .filter(|&i| {
-                matches!(
-                    result.discordant[contig_start + i].category,
-                    Category::BOnlyPass | Category::BOnlyFilt
-                )
-            })
-            .collect();
-        result.dedup_alt_reps.b += dedup_against_matched(
-            chrom,
-            fa_reader,
-            fasta_contigs,
-            seq_len,
-            &result.discordant[contig_start..],
-            &mut removed,
-            &b_only,
-            &b_idx,
-            &shared_pass,
-            false,
-        );
+    // Phase 2: Before haplotype reconciliation, remove unshared rows that duplicate exact-matched
+    // `SharedPass` variants on the same contig (prevents TP+FP/FN and double-TP).
+    if let Some(ref ctx) = ctx
+        && !shared_pass.is_empty()
+    {
+        for (side_a, side_idx, dedup_cnt) in [
+            (true, &a_idx, &mut result.dedup_alt_reps.a),
+            (false, &b_idx, &mut result.dedup_alt_reps.b),
+        ] {
+            let unshared: Vec<usize> = (0..removed.len())
+                .filter(|&i| {
+                    let cat = result.discordant[contig_start + i].category;
+                    if side_a {
+                        matches!(cat, Category::AOnlyPass | Category::AOnlyFilt)
+                    } else {
+                        matches!(cat, Category::BOnlyPass | Category::BOnlyFilt)
+                    }
+                })
+                .collect();
+            *dedup_cnt += dedup_against_set(
+                ctx,
+                &result.discordant[contig_start..],
+                &mut removed,
+                &unshared,
+                side_idx,
+                &shared_pass,
+            );
+        }
     }
 
     // Phase 3: Local haplotype reconciliation across the 5 passes.
     let report = result.haplotype.get_or_insert_with(HaplotypeReport::default);
     for (pass, group) in &PASSES {
-        let a_vars = candidates(
-            &result.discordant[contig_start..],
-            &removed,
-            pass.a_cats,
-            true,
-            pass.mode,
-        );
-        let b_vars = candidates(
-            &result.discordant[contig_start..],
-            &removed,
-            pass.b_cats,
-            false,
-            pass.mode,
-        );
+        let slice = &result.discordant[contig_start..];
+        let a_vars = candidates(slice, &removed, pass.a_cats, true, pass.mode);
+        let b_vars = candidates(slice, &removed, pass.b_cats, false, pass.mode);
         let summary = match group {
             PassGroup::Genotype => &mut report.genotype,
             PassGroup::Allele => &mut report.allele,
@@ -653,104 +624,30 @@ pub fn compare_contig(
             all_ids.dedup();
 
             for rel_idx in all_ids {
-                let in_a = a_set.contains(&rel_idx);
-                let in_b = b_set.contains(&rel_idx);
-                let abs_idx = contig_start + rel_idx;
+                let (in_a, in_b) = (a_set.contains(&rel_idx), b_set.contains(&rel_idx));
+                let row = &mut result.discordant[contig_start + rel_idx];
 
-                // If a two-sided row (e.g. `a_pass_b_filt`, `a_filt_b_pass`, or `gt_mismatch`)
-                // matched on only one side, split off the unmatched side into its own row so it
-                // is properly evaluated by later passes and duplicate resolution.
+                // If a two-sided row matched on only one side, split off the unmatched side.
                 let split_row = match (in_a, in_b) {
-                    (true, false) if result.discordant[abs_idx].b_filter.is_some() => {
-                        let row = &mut result.discordant[abs_idx];
-                        let b_filter = row.b_filter.take().unwrap();
-                        let b_gt = row.b_gt.take();
-                        let b_dp = row.b_dp.take();
-                        let b_gq = row.b_gq.take();
-                        let b_cat = if b_filter.as_ref() == "PASS" {
-                            Category::BOnlyPass
-                        } else {
-                            Category::BOnlyFilt
-                        };
-                        let (v_start, v_end) = row.key.span();
-                        let ov = a_idx
-                            .overlapping(v_start, v_end, overlap_slop, &row.key)
-                            .into_iter()
-                            .map(|r| r.format_overlap_summary())
-                            .collect();
-                        Some(DiscordantVariant {
-                            chrom: row.chrom.clone(),
-                            key: row.key.clone(),
-                            category: b_cat,
-                            a_filter: None,
-                            b_filter: Some(b_filter),
-                            a_gt: None,
-                            b_gt,
-                            a_dp: None,
-                            a_gq: None,
-                            b_dp,
-                            b_gq,
-                            overlapping_other: ov,
-                            dist_to_region_bound: row.dist_to_region_bound,
-                            dist_to_homopolymer: None,
-                            vep: None,
-                        })
+                    (true, false) if row.b_filter.is_some() => {
+                        Some(split_unmatched_side(row, true, &a_idx, overlap_slop))
                     }
-                    (false, true) if result.discordant[abs_idx].a_filter.is_some() => {
-                        let row = &mut result.discordant[abs_idx];
-                        let a_filter = row.a_filter.take().unwrap();
-                        let a_gt = row.a_gt.take();
-                        let a_dp = row.a_dp.take();
-                        let a_gq = row.a_gq.take();
-                        let a_cat = if a_filter.as_ref() == "PASS" {
-                            Category::AOnlyPass
-                        } else {
-                            Category::AOnlyFilt
-                        };
-                        let (v_start, v_end) = row.key.span();
-                        let ov = b_idx
-                            .overlapping(v_start, v_end, overlap_slop, &row.key)
-                            .into_iter()
-                            .map(|r| r.format_overlap_summary())
-                            .collect();
-                        Some(DiscordantVariant {
-                            chrom: row.chrom.clone(),
-                            key: row.key.clone(),
-                            category: a_cat,
-                            a_filter: Some(a_filter),
-                            b_filter: None,
-                            a_gt,
-                            b_gt: None,
-                            a_dp,
-                            a_gq,
-                            b_dp: None,
-                            b_gq: None,
-                            overlapping_other: ov,
-                            dist_to_region_bound: row.dist_to_region_bound,
-                            dist_to_homopolymer: None,
-                            vep: None,
-                        })
+                    (false, true) if row.a_filter.is_some() => {
+                        Some(split_unmatched_side(row, false, &b_idx, overlap_slop))
                     }
                     _ => None,
                 };
 
-                let row = &mut result.discordant[abs_idx];
                 row.category = pass.target;
-                if in_a {
-                    for (other, label) in &b_labels {
-                        if *other != rel_idx && !row.overlapping_other.contains(label) {
-                            row.overlapping_other.push(label.clone());
+                for (active, labels) in [(in_a, &b_labels), (in_b, &a_labels)] {
+                    if active {
+                        for (other, label) in labels {
+                            if *other != rel_idx && !row.overlapping_other.contains(label) {
+                                row.overlapping_other.push(label.clone());
+                            }
                         }
                     }
                 }
-                if in_b {
-                    for (other, label) in &a_labels {
-                        if *other != rel_idx && !row.overlapping_other.contains(label) {
-                            row.overlapping_other.push(label.clone());
-                        }
-                    }
-                }
-
                 if let Some(extra) = split_row {
                     result.discordant.push(extra);
                     removed.push(false);
@@ -760,32 +657,20 @@ pub fn compare_contig(
     }
 
     // Phase 4: Post-reconciliation duplicate resolution on each side independently.
-    // Catches any remaining unshared variants that are alternate representations of:
-    //  - already matched variants (`SharedPass`, `HapMatch`, `GtMismatch`, `HapGtMismatch`, etc.),
-    //  - or other remaining unshared variants in the same VCF.
-    if has_fasta_contig {
-        result.dedup_alt_reps.a += dedup_side_post_reconcile(
-            chrom,
-            fa_reader,
-            fasta_contigs,
-            seq_len,
-            &result.discordant[contig_start..],
-            &mut removed,
-            &a_idx,
-            &shared_pass,
-            true,
-        );
-        result.dedup_alt_reps.b += dedup_side_post_reconcile(
-            chrom,
-            fa_reader,
-            fasta_contigs,
-            seq_len,
-            &result.discordant[contig_start..],
-            &mut removed,
-            &b_idx,
-            &shared_pass,
-            false,
-        );
+    if let Some(ref ctx) = ctx {
+        for (side_a, side_idx, dedup_cnt) in [
+            (true, &a_idx, &mut result.dedup_alt_reps.a),
+            (false, &b_idx, &mut result.dedup_alt_reps.b),
+        ] {
+            *dedup_cnt += dedup_side_post_reconcile(
+                ctx,
+                &result.discordant[contig_start..],
+                &mut removed,
+                side_idx,
+                &shared_pass,
+                side_a,
+            );
+        }
     }
 
     // Phase 5: Drop deduplicated rows from this contig's discordant slice.
@@ -796,6 +681,60 @@ pub fn compare_contig(
                 result.discordant.push(row);
             }
         }
+    }
+}
+
+/// Detach the unmatched side (`!keep_a`) from a two-sided row into its own unshared row.
+fn split_unmatched_side(
+    row: &mut DiscordantVariant,
+    keep_a: bool,
+    other_idx: &IntervalIndex<'_>,
+    overlap_slop: u64,
+) -> DiscordantVariant {
+    let (filter, gt, dp, gq) = if keep_a {
+        (
+            row.b_filter.take().unwrap(),
+            row.b_gt.take(),
+            row.b_dp.take(),
+            row.b_gq.take(),
+        )
+    } else {
+        (
+            row.a_filter.take().unwrap(),
+            row.a_gt.take(),
+            row.a_dp.take(),
+            row.a_gq.take(),
+        )
+    };
+    let is_pass = filter.as_ref() == "PASS";
+    let category = match (keep_a, is_pass) {
+        (true, true) => Category::BOnlyPass,
+        (true, false) => Category::BOnlyFilt,
+        (false, true) => Category::AOnlyPass,
+        (false, false) => Category::AOnlyFilt,
+    };
+    let (v_start, v_end) = row.key.span();
+    let overlapping_other = other_idx
+        .overlapping(v_start, v_end, overlap_slop, &row.key)
+        .into_iter()
+        .map(|r| r.format_overlap_summary())
+        .collect();
+    DiscordantVariant {
+        chrom: row.chrom.clone(),
+        key: row.key.clone(),
+        category,
+        a_filter: (!keep_a).then(|| Arc::clone(&filter)),
+        b_filter: keep_a.then_some(filter),
+        a_gt: if keep_a { None } else { gt.clone() },
+        b_gt: if keep_a { gt } else { None },
+        a_dp: if keep_a { None } else { dp },
+        a_gq: if keep_a { None } else { gq },
+        b_dp: if keep_a { dp } else { None },
+        b_gq: if keep_a { gq } else { None },
+        overlapping_other,
+        dist_to_region_bound: row.dist_to_region_bound,
+        dist_to_homopolymer: None,
+        vep: None,
     }
 }
 
@@ -916,193 +855,178 @@ fn candidates(
         .collect()
 }
 
+/// Shared FASTA context for deduplication on a single contig present in the FASTA.
+struct ContigFasta<'a> {
+    chrom: &'a str,
+    reader: &'a faidx::Reader,
+    fasta_contigs: &'a HashSet<String>,
+    seq_len: u64,
+}
+
+impl ContigFasta<'_> {
+    fn flex(&self, key: &VariantKey) -> (u64, u64) {
+        flex_span(self.reader, self.chrom, self.seq_len, key)
+    }
+
+    fn canon(&self, key: &VariantKey) -> Option<CanonEdit> {
+        canonical_edit(self.reader, self.chrom, self.seq_len, key)
+    }
+
+    fn allele_matches(&self, a: &[HapVariant], b: &[HapVariant]) -> Vec<crate::haplotype::HaplotypeMatch> {
+        let mut scratch = HaplotypeSummary::default();
+        reconcile_contig_with_reader(
+            self.reader,
+            self.fasta_contigs,
+            self.chrom,
+            a,
+            b,
+            MatchMode::Allele,
+            &mut scratch,
+        )
+    }
+}
+
 type CanonEdit = (u64, u64, Vec<u8>);
 
-/// Remove rows in `unmatched_indices` that produce the exact same alternate allele(s) as any
-/// subset of `matched_lookup` (in `MatchMode::Allele`). Returns the number of rows removed.
-#[allow(clippy::too_many_arguments)]
-fn dedup_against_matched(
-    chrom: &str,
-    reader: &faidx::Reader,
-    fasta_contigs: &HashSet<String>,
-    seq_len: u64,
+fn allele_hv(id: usize, key: &VariantKey) -> HapVariant {
+    HapVariant {
+        id,
+        shared_id: None,
+        key: key.clone(),
+        gt: GenotypeClass::SiteOnly,
+    }
+}
+
+/// Remove rows in `unmatched` that produce the exact same alternate allele(s) as any subset of
+/// `reference` (in `MatchMode::Allele`). Returns the number of rows removed.
+fn dedup_against_set(
+    ctx: &ContigFasta<'_>,
     rows: &[DiscordantVariant],
     removed: &mut [bool],
-    unmatched_indices: &[usize],
+    unmatched: &[usize],
     side_idx: &IntervalIndex<'_>,
-    matched_lookup: &HashMap<VariantKey, GenotypeClass>,
-    side_a: bool,
+    reference: &HashSet<VariantKey>,
 ) -> u64 {
-    if unmatched_indices.is_empty() || matched_lookup.is_empty() {
+    if unmatched.is_empty() || reference.is_empty() {
         return 0;
     }
 
-    // Collect only matched variants lying within `HAP_WINDOW_BP` of any unmatched candidate's
-    // flexible repeat span, avoiding O(N) work over distant exact matches.
-    let mut nearby_matched: HashSet<&VariantKey> = HashSet::new();
-    for &rel_idx in unmatched_indices {
-        if removed[rel_idx] {
+    let mut nearby: HashSet<&VariantKey> = HashSet::new();
+    for &i in unmatched {
+        if removed[i] {
             continue;
         }
-        let (fs, fe) = flex_span(reader, chrom, seq_len, &rows[rel_idx].key);
-        let q_start = fs.saturating_sub(HAP_WINDOW_BP);
-        let q_end = fe.saturating_add(HAP_WINDOW_BP);
-        for iv in side_idx.lapper.find(q_start, q_end) {
-            let rec = side_idx.records[iv.val];
-            if matched_lookup.contains_key(&rec.key) {
-                nearby_matched.insert(&rec.key);
+        let (fs, fe) = ctx.flex(&rows[i].key);
+        for iv in side_idx
+            .lapper
+            .find(fs.saturating_sub(HAP_WINDOW_BP), fe.saturating_add(HAP_WINDOW_BP))
+        {
+            let key = &side_idx.records[iv.val].key;
+            if reference.contains(key) {
+                nearby.insert(key);
             }
         }
     }
-    if nearby_matched.is_empty() {
+    if nearby.is_empty() {
         return 0;
     }
 
-    // Deduplicate canonical edits inside `nearby_matched` so two trans-het copies of the same
-    // indel on the matched side cannot combine in Allele mode into a double-length indel.
-    let mut matched_canon: HashSet<CanonEdit> = HashSet::new();
-    let mut matched_hap_vars: Vec<HapVariant> = Vec::new();
-    let mut sorted_matched: Vec<&VariantKey> = nearby_matched.into_iter().collect();
-    sorted_matched.sort_unstable();
-    for (m_id, key) in sorted_matched.into_iter().enumerate() {
-        let gt = matched_lookup[key].clone();
-        if let Some(ce) = canonical_edit(reader, chrom, seq_len, key)
-            && !matched_canon.insert(ce)
+    // Deduplicate canonical edits on the reference side so trans-het copies cannot double up.
+    let mut ref_canon: HashSet<CanonEdit> = HashSet::new();
+    let mut ref_vars: Vec<HapVariant> = Vec::new();
+    let mut sorted_nearby: Vec<&VariantKey> = nearby.into_iter().collect();
+    sorted_nearby.sort_unstable();
+    for (id, key) in sorted_nearby.into_iter().enumerate() {
+        if let Some(ce) = ctx.canon(key)
+            && !ref_canon.insert(ce)
         {
             continue;
         }
-        matched_hap_vars.push(HapVariant {
-            id: m_id,
-            shared_id: None,
-            key: key.clone(),
-            gt,
-        });
+        ref_vars.push(allele_hv(id, key));
     }
 
+    // Fast path for single-variant equivalents; group remaining candidates by canonical edit
+    // so two identical unmatched indels cannot combine into a 2x indel.
     let mut count = 0u64;
-    // Fast path: single-variant canonical edit match against `matched_canon`, and group remaining
-    // candidates by canonical edit so two identical unmatched indels cannot combine into a 2x indel.
     let mut by_canon: HashMap<CanonEdit, Vec<usize>> = HashMap::new();
     let mut groups: Vec<Vec<usize>> = Vec::new();
-    for &rel_idx in unmatched_indices {
-        if removed[rel_idx] {
+    for &i in unmatched {
+        if removed[i] {
             continue;
         }
-        if let Some(ce) = canonical_edit(reader, chrom, seq_len, &rows[rel_idx].key) {
-            if matched_canon.contains(&ce) {
-                removed[rel_idx] = true;
+        match ctx.canon(&rows[i].key) {
+            Some(ce) if ref_canon.contains(&ce) => {
+                removed[i] = true;
                 count += 1;
-            } else {
-                by_canon.entry(ce).or_default().push(rel_idx);
             }
-        } else {
-            groups.push(vec![rel_idx]);
+            Some(ce) => by_canon.entry(ce).or_default().push(i),
+            None => groups.push(vec![i]),
         }
     }
-    for (_, g) in by_canon {
-        groups.push(g);
-    }
-    if groups.is_empty() {
-        return count;
-    }
-    // Deterministic order by first row index.
+    groups.extend(by_canon.into_values());
     groups.sort_unstable_by_key(|g| g[0]);
 
-    // Multi-variant haplotype check (e.g. MNV vs constituent SNPs, complex indel vs SNP+indel).
-    // Loop in case multiple overlapping duplicate representations exist in `groups`.
-    let mut scratch = HaplotypeSummary::default();
+    // Multi-variant haplotype check (e.g. MNV vs SNPs, complex indel vs SNP+indel).
     loop {
-        let mut u_vars: Vec<HapVariant> = Vec::new();
-        for (g_idx, g) in groups.iter().enumerate() {
-            if g.iter().all(|&i| removed[i]) {
-                continue;
-            }
-            let rep = g[0];
-            let gt = if side_a {
-                rows[rep].a_gt.clone()
-            } else {
-                rows[rep].b_gt.clone()
-            }
-            .unwrap_or(GenotypeClass::SiteOnly);
-            u_vars.push(HapVariant {
-                id: g_idx,
-                shared_id: None,
-                key: rows[rep].key.clone(),
-                gt,
-            });
-        }
+        let u_vars: Vec<HapVariant> = groups
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| !removed[g[0]])
+            .map(|(g_idx, g)| allele_hv(g_idx, &rows[g[0]].key))
+            .collect();
         if u_vars.is_empty() {
             break;
         }
-        let matches = reconcile_contig_with_reader(
-            reader,
-            fasta_contigs,
-            chrom,
-            &matched_hap_vars,
-            &u_vars,
-            MatchMode::Allele,
-            &mut scratch,
-        );
+        let matches = ctx.allele_matches(&ref_vars, &u_vars);
         if matches.is_empty() {
             break;
         }
-        let mut any_removed = false;
         for m in matches {
             for g_idx in m.b_ids {
-                for &rel_idx in &groups[g_idx] {
-                    if !removed[rel_idx] {
-                        removed[rel_idx] = true;
+                for &i in &groups[g_idx] {
+                    if !removed[i] {
+                        removed[i] = true;
                         count += 1;
-                        any_removed = true;
                     }
                 }
             }
         }
-        if !any_removed {
-            break;
-        }
     }
-
     count
 }
 
-/// Deduplicate single-variant canonical edit duplicates among `indices` on one side, keeping the
-/// highest-GQ record (tie-breaking by smallest `VariantKey`).
+/// Collapse single-variant canonical edit duplicates among `indices`, keeping highest GQ.
 fn dedup_single_variant_unmatched(
-    chrom: &str,
-    reader: &faidx::Reader,
-    seq_len: u64,
+    ctx: &ContigFasta<'_>,
     rows: &[DiscordantVariant],
     removed: &mut [bool],
     indices: &[usize],
     side_a: bool,
 ) -> u64 {
     let mut by_canon: HashMap<CanonEdit, Vec<usize>> = HashMap::new();
-    for &rel_idx in indices {
-        if removed[rel_idx] {
-            continue;
-        }
-        if let Some(ce) = canonical_edit(reader, chrom, seq_len, &rows[rel_idx].key) {
-            by_canon.entry(ce).or_default().push(rel_idx);
+    for &i in indices {
+        if !removed[i]
+            && let Some(ce) = ctx.canon(&rows[i].key)
+        {
+            by_canon.entry(ce).or_default().push(i);
         }
     }
-
     let mut count = 0u64;
-    for (_, group) in by_canon {
-        if group.len() < 2 {
-            continue;
-        }
+    for group in by_canon.into_values().filter(|g| g.len() >= 2) {
         let best = *group
             .iter()
             .min_by(|&&i, &&j| {
-                let gq_i = if side_a { rows[i].a_gq } else { rows[i].b_gq };
-                let gq_j = if side_a { rows[j].a_gq } else { rows[j].b_gq };
+                let (gq_i, gq_j) = if side_a {
+                    (rows[i].a_gq, rows[j].a_gq)
+                } else {
+                    (rows[i].b_gq, rows[j].b_gq)
+                };
                 gq_j.cmp(&gq_i).then_with(|| rows[i].key.cmp(&rows[j].key))
             })
             .unwrap();
-        for rel_idx in group {
-            if rel_idx != best && !removed[rel_idx] {
-                removed[rel_idx] = true;
+        for i in group {
+            if i != best && !removed[i] {
+                removed[i] = true;
                 count += 1;
             }
         }
@@ -1110,167 +1034,81 @@ fn dedup_single_variant_unmatched(
     count
 }
 
-/// Deduplicate multi-variant self-duplicates among remaining unmatched rows on one side
-/// (e.g. an unmatched MNV together with its constituent SNPs). Expects single-variant duplicates
-/// to have been collapsed already.
-#[allow(clippy::too_many_arguments)]
+/// Collapse multi-variant self-duplicates among remaining unmatched rows (e.g. an unmatched MNV
+/// alongside its constituent SNPs). Expects single-variant duplicates to be collapsed already.
 fn dedup_multi_variant_self(
-    chrom: &str,
-    reader: &faidx::Reader,
-    fasta_contigs: &HashSet<String>,
-    seq_len: u64,
+    ctx: &ContigFasta<'_>,
     rows: &[DiscordantVariant],
     removed: &mut [bool],
     indices: &[usize],
-    side_a: bool,
+    side_idx: &IntervalIndex<'_>,
 ) -> u64 {
-    let active: Vec<usize> = indices.iter().copied().filter(|&i| !removed[i]).collect();
+    let mut active: Vec<usize> = indices.iter().copied().filter(|&i| !removed[i]).collect();
     if active.len() < 3 {
-        // Needs at least 1 composite + 2 constituent variants (1-to-1 duplicates already collapsed).
         return 0;
     }
-
-    // Group active rows into local clusters using flexible spans + HAP_WINDOW_BP.
-    let mut spanned: Vec<(u64, u64, usize)> = active
-        .iter()
-        .map(|&i| {
-            let (s, e) = flex_span(reader, chrom, seq_len, &rows[i].key);
-            (s, e, i)
-        })
-        .collect();
-    spanned.sort_unstable_by_key(|&(s, e, _)| (s, e));
-
-    let mut clusters: Vec<Vec<usize>> = Vec::new();
-    let mut cur: Vec<usize> = Vec::new();
-    let mut cur_end = 0u64;
-    for (s, e, idx) in spanned {
-        if cur.is_empty() {
-            cur.push(idx);
-            cur_end = e;
-        } else if s <= cur_end.saturating_add(HAP_WINDOW_BP) {
-            cur.push(idx);
-            cur_end = cur_end.max(e);
-        } else {
-            if cur.len() >= 3 {
-                clusters.push(std::mem::take(&mut cur));
-            } else {
-                cur.clear();
-            }
-            cur.push(idx);
-            cur_end = e;
-        }
-    }
-    if cur.len() >= 3 {
-        clusters.push(cur);
-    }
+    let key_to_idx: HashMap<&VariantKey, usize> =
+        active.iter().map(|&i| (&rows[i].key, i)).collect();
+    // Test longer/more composite variants first (e.g. drop MNV in favor of constituent SNPs).
+    active.sort_by(|&i, &j| {
+        let (ki, kj) = (&rows[i].key, &rows[j].key);
+        let li = ki.ref_allele.len().max(ki.alt_allele.len());
+        let lj = kj.ref_allele.len().max(kj.alt_allele.len());
+        lj.cmp(&li).then_with(|| ki.cmp(kj))
+    });
 
     let mut count = 0u64;
-    let mut scratch = HaplotypeSummary::default();
-    let make_hv = |rel_idx: usize| -> HapVariant {
-        let gt = if side_a {
-            rows[rel_idx].a_gt.clone()
-        } else {
-            rows[rel_idx].b_gt.clone()
+    for cand in active {
+        if removed[cand] {
+            continue;
         }
-        .unwrap_or(GenotypeClass::SiteOnly);
-        HapVariant {
-            id: rel_idx,
-            shared_id: None,
-            key: rows[rel_idx].key.clone(),
-            gt,
-        }
-    };
-
-    for mut cluster in clusters {
-        // Test longer/more composite variants first so e.g. MNVs are dropped in favor of SNPs.
-        cluster.sort_by(|&i, &j| {
-            let ki = &rows[i].key;
-            let kj = &rows[j].key;
-            let li = ki.ref_allele.len().max(ki.alt_allele.len());
-            let lj = kj.ref_allele.len().max(kj.alt_allele.len());
-            lj.cmp(&li).then_with(|| ki.cmp(kj))
-        });
-
-        for &cand in &cluster {
-            if removed[cand] {
-                continue;
-            }
-            let others: Vec<HapVariant> = cluster
-                .iter()
-                .copied()
-                .filter(|&o| o != cand && !removed[o])
-                .map(make_hv)
-                .collect();
-            if others.len() < 2 {
-                continue;
-            }
-            let matches = reconcile_contig_with_reader(
-                reader,
-                fasta_contigs,
-                chrom,
-                &[make_hv(cand)],
-                &others,
-                MatchMode::Allele,
-                &mut scratch,
-            );
-            if !matches.is_empty() {
-                removed[cand] = true;
-                count += 1;
-            }
+        let (fs, fe) = ctx.flex(&rows[cand].key);
+        let others: Vec<HapVariant> = side_idx
+            .lapper
+            .find(fs.saturating_sub(HAP_WINDOW_BP), fe.saturating_add(HAP_WINDOW_BP))
+            .filter_map(|iv| key_to_idx.get(&side_idx.records[iv.val].key).copied())
+            .filter(|&o| o != cand && !removed[o])
+            .map(|o| allele_hv(o, &rows[o].key))
+            .collect();
+        if others.len() >= 2 && !ctx.allele_matches(&[allele_hv(cand, &rows[cand].key)], &others).is_empty() {
+            removed[cand] = true;
+            count += 1;
         }
     }
-
     count
 }
 
 /// Post-reconciliation deduplication for one side (A or B) on a single contig.
-#[allow(clippy::too_many_arguments)]
 fn dedup_side_post_reconcile(
-    chrom: &str,
-    reader: &faidx::Reader,
-    fasta_contigs: &HashSet<String>,
-    seq_len: u64,
+    ctx: &ContigFasta<'_>,
     rows: &[DiscordantVariant],
     removed: &mut [bool],
     side_idx: &IntervalIndex<'_>,
-    shared_pass: &HashMap<VariantKey, GenotypeClass>,
+    shared_pass: &HashSet<VariantKey>,
     side_a: bool,
 ) -> u64 {
+    let (only_pass_cat, only_filt_cat) = if side_a {
+        (Category::AOnlyPass, Category::AOnlyFilt)
+    } else {
+        (Category::BOnlyPass, Category::BOnlyFilt)
+    };
+    let collect_cat = |cat, removed: &[bool]| -> Vec<usize> {
+        (0..rows.len())
+            .filter(|&i| !removed[i] && rows[i].category == cat)
+            .collect()
+    };
+
     let mut count = 0u64;
-    let only_pass_cat = if side_a {
-        Category::AOnlyPass
-    } else {
-        Category::BOnlyPass
-    };
-    let only_filt_cat = if side_a {
-        Category::AOnlyFilt
-    } else {
-        Category::BOnlyFilt
-    };
-
-    let only_pass: Vec<usize> = (0..rows.len())
-        .filter(|&i| !removed[i] && rows[i].category == only_pass_cat)
-        .collect();
-
+    let only_pass = collect_cat(only_pass_cat, removed);
     if !only_pass.is_empty() {
-        // 4a. Collapse single-variant equivalent duplicates among remaining unshared PASS rows.
-        count += dedup_single_variant_unmatched(
-            chrom,
-            reader,
-            seq_len,
-            rows,
-            removed,
-            &only_pass,
-            side_a,
-        );
+        count += dedup_single_variant_unmatched(ctx, rows, removed, &only_pass, side_a);
 
-        // 4b. Remove remaining unshared PASS rows that duplicate any matched PASS variant on this side.
-        let mut matched_pass: HashMap<VariantKey, GenotypeClass> = shared_pass.clone();
+        let mut matched_pass = shared_pass.clone();
         for (i, row) in rows.iter().enumerate() {
             if removed[i] {
                 continue;
             }
-            let is_matched_pass = if side_a {
+            let matched = if side_a {
                 row.a_filter.as_deref() == Some("PASS")
                     && matches!(
                         row.category,
@@ -1291,90 +1129,26 @@ fn dedup_side_post_reconcile(
                             | Category::HapAFiltBPass
                     )
             };
-            if is_matched_pass {
-                let gt = if side_a {
-                    row.a_gt.clone()
-                } else {
-                    row.b_gt.clone()
-                }
-                .unwrap_or(GenotypeClass::SiteOnly);
-                matched_pass.insert(row.key.clone(), gt);
+            if matched {
+                matched_pass.insert(row.key.clone());
             }
         }
-        count += dedup_against_matched(
-            chrom,
-            reader,
-            fasta_contigs,
-            seq_len,
-            rows,
-            removed,
-            &only_pass,
-            side_idx,
-            &matched_pass,
-            side_a,
-        );
-
-        // 4c. Collapse multi-variant self-duplicates among remaining unmatched PASS rows.
-        count += dedup_multi_variant_self(
-            chrom,
-            reader,
-            fasta_contigs,
-            seq_len,
-            rows,
-            removed,
-            &only_pass,
-            side_a,
-        );
+        count += dedup_against_set(ctx, rows, removed, &only_pass, side_idx, &matched_pass);
+        count += dedup_multi_variant_self(ctx, rows, removed, &only_pass, side_idx);
     }
 
-    // 4d. Deduplicate remaining unshared Filtered rows against each other and against all kept
-    // PASS + matched Filtered variants on the same side.
-    let only_filt: Vec<usize> = (0..rows.len())
-        .filter(|&i| !removed[i] && rows[i].category == only_filt_cat)
-        .collect();
+    let only_filt = collect_cat(only_filt_cat, removed);
     if !only_filt.is_empty() {
-        count += dedup_single_variant_unmatched(
-            chrom,
-            reader,
-            seq_len,
-            rows,
-            removed,
-            &only_filt,
-            side_a,
-        );
+        count += dedup_single_variant_unmatched(ctx, rows, removed, &only_filt, side_a);
 
-        let mut kept_non_filt_only: HashMap<VariantKey, GenotypeClass> = shared_pass.clone();
+        let mut kept = shared_pass.clone();
         for (i, row) in rows.iter().enumerate() {
-            if removed[i] || row.category == only_filt_cat {
-                continue;
-            }
-            let present = if side_a {
-                row.a_filter.is_some()
-            } else {
-                row.b_filter.is_some()
-            };
-            if present {
-                let gt = if side_a {
-                    row.a_gt.clone()
-                } else {
-                    row.b_gt.clone()
-                }
-                .unwrap_or(GenotypeClass::SiteOnly);
-                kept_non_filt_only.insert(row.key.clone(), gt);
+            let present = if side_a { row.a_filter.is_some() } else { row.b_filter.is_some() };
+            if !removed[i] && row.category != only_filt_cat && present {
+                kept.insert(row.key.clone());
             }
         }
-        count += dedup_against_matched(
-            chrom,
-            reader,
-            fasta_contigs,
-            seq_len,
-            rows,
-            removed,
-            &only_filt,
-            side_idx,
-            &kept_non_filt_only,
-            side_a,
-        );
+        count += dedup_against_set(ctx, rows, removed, &only_filt, side_idx, &kept);
     }
 
     count
