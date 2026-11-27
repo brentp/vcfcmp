@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -17,6 +17,8 @@ use crate::variant::{GenotypeClass, VariantKey, VariantRecord, trim_variant};
 pub struct VcfMeta {
     pub contigs: Vec<String>,
     pub contig_set: HashSet<String>,
+    /// Contig lengths declared in the header (`##contig=<...,length=N>`), where present.
+    pub contig_lengths: HashMap<String, u64>,
     pub samples: Vec<String>,
 }
 
@@ -49,7 +51,6 @@ pub struct VcfSource {
     pass_str: Arc<str>,
     pending: Option<(String, Vec<VariantRecord>)>,
     finished_contigs: HashSet<String>,
-    pub seen_contigs: Vec<String>,
     pub stats: ReadStats,
     eof: bool,
 }
@@ -92,7 +93,6 @@ impl VcfSource {
             pass_str,
             pending: None,
             finished_contigs: HashSet::new(),
-            seen_contigs: Vec::new(),
             stats: ReadStats::default(),
             eof: false,
         })
@@ -167,45 +167,49 @@ impl VcfSource {
         arc
     }
 
-    /// Close reader and check `bcftools norm` exit status + stderr (if normalizing).
-    fn finish_child(&mut self, read_err: Option<anyhow::Error>) -> Result<()> {
+    /// Close the reader and reap `bcftools norm` (if normalizing), returning its label, exit
+    /// status and trimmed stderr.
+    fn reap_child(&mut self) -> Result<Option<(String, ExitStatus, String)>> {
         // Close reader before waiting so the pipe closes cleanly.
-        let _ = self.reader.take();
-        if let Some(mut norm) = self.child.take() {
-            let status = norm
-                .child
-                .wait()
-                .with_context(|| format!("Failed waiting for `bcftools norm` on {}", norm.label))?;
-            let stderr_msg = norm
-                .stderr_handle
-                .take()
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
-            let trimmed_err = stderr_msg.trim();
-            if !status.success() {
-                if let Some(re) = read_err {
-                    bail!(
-                        "`bcftools norm` failed on {} with status {status} ({re}):\n{trimmed_err}",
-                        norm.label
-                    );
-                } else {
-                    bail!(
-                        "`bcftools norm` failed on {} with status {status}:\n{trimmed_err}",
-                        norm.label
-                    );
-                }
-            }
-            if let Some(re) = read_err {
-                if trimmed_err.is_empty() {
-                    return Err(re);
-                } else {
-                    bail!("{re}\nbcftools stderr ({}):\n{trimmed_err}", norm.label);
-                }
-            }
-        } else if let Some(re) = read_err {
-            return Err(re);
+        self.reader = None;
+        let Some(mut norm) = self.child.take() else {
+            return Ok(None);
+        };
+        let status = norm
+            .child
+            .wait()
+            .with_context(|| format!("Failed waiting for `bcftools norm` on {}", norm.label))?;
+        let stderr = norm
+            .stderr_handle
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        Ok(Some((norm.label, status, stderr.trim().to_string())))
+    }
+
+    /// Finish after a clean EOF: fails if `bcftools norm` exited unsuccessfully.
+    fn finish_clean(&mut self) -> Result<()> {
+        if let Some((label, status, stderr)) = self.reap_child()?
+            && !status.success()
+        {
+            bail!("`bcftools norm` failed on {label} with status {status}:\n{stderr}");
         }
         Ok(())
+    }
+
+    /// Finish after a read error, folding in `bcftools norm`'s status and stderr if normalizing.
+    fn read_failure(&mut self, err: anyhow::Error) -> anyhow::Error {
+        match self.reap_child() {
+            Err(wait_err) => wait_err.context(err.to_string()),
+            Ok(None) => err,
+            Ok(Some((label, status, stderr))) if !status.success() => anyhow::anyhow!(
+                "`bcftools norm` failed on {label} with status {status} ({err}):\n{stderr}"
+            ),
+            Ok(Some((label, _, stderr))) if !stderr.is_empty() => {
+                anyhow::anyhow!("{err}\nbcftools stderr ({label}):\n{stderr}")
+            }
+            Ok(Some(_)) => err,
+        }
     }
 
     /// Read the next contiguous contig block from this VCF/BCF source.
@@ -233,7 +237,7 @@ impl VcfSource {
             Some(r) => r.empty_record(),
             None => {
                 if let Some(chrom) = current_chrom {
-                    self.mark_contig_finished(&chrom)?;
+                    self.finished_contigs.insert(chrom.clone());
                     return Ok(Some((chrom, contig_map)));
                 }
                 return Ok(None);
@@ -249,9 +253,9 @@ impl VcfSource {
             let Some(res) = next_res else {
                 // Clean EOF
                 self.eof = true;
-                self.finish_child(None)?;
+                self.finish_clean()?;
                 if let Some(chrom) = current_chrom {
-                    self.mark_contig_finished(&chrom)?;
+                    self.finished_contigs.insert(chrom.clone());
                     return Ok(Some((chrom, contig_map)));
                 }
                 return Ok(None);
@@ -260,8 +264,7 @@ impl VcfSource {
             if let Err(e) = res {
                 self.eof = true;
                 let err = anyhow::Error::new(e).context("Failed to read VCF/BCF record");
-                self.finish_child(Some(err))?;
-                unreachable!();
+                return Err(self.read_failure(err));
             }
 
             let Some(rid) = record.rid() else {
@@ -304,18 +307,11 @@ impl VcfSource {
                     }
                     self.pending = Some((chrom, decomposed));
                     let finished = current_chrom.take().unwrap();
-                    self.mark_contig_finished(&finished)?;
+                    self.finished_contigs.insert(finished.clone());
                     return Ok(Some((finished, contig_map)));
                 }
             }
         }
-    }
-
-    fn mark_contig_finished(&mut self, chrom: &str) -> Result<()> {
-        if self.finished_contigs.insert(chrom.to_string()) {
-            self.seen_contigs.push(chrom.to_string());
-        }
-        Ok(())
     }
 
     fn decompose_record(
@@ -451,6 +447,15 @@ fn extract_meta(header: &bcf::header::HeaderView) -> VcfMeta {
             }
         }
     }
+    let mut contig_lengths = HashMap::new();
+    for rec in header.header_records() {
+        if let bcf::HeaderRecord::Contig { values, .. } = rec
+            && let Some(id) = values.get("ID")
+            && let Some(len) = values.get("length").and_then(|l| l.parse::<u64>().ok())
+        {
+            contig_lengths.insert(id.clone(), len);
+        }
+    }
     let samples = if header.sample_count() > 0 {
         header
             .samples()
@@ -463,6 +468,7 @@ fn extract_meta(header: &bcf::header::HeaderView) -> VcfMeta {
     VcfMeta {
         contigs,
         contig_set,
+        contig_lengths,
         samples,
     }
 }
@@ -519,49 +525,84 @@ pub fn validate_contigs(
     Ok(())
 }
 
-/// Ensure every contig observed in records of A or B exists in both headers (when headers declare contigs),
-/// has no `chr`-prefix discrepancy between A and B, and agrees with `--region` even for headerless VCFs.
-pub fn validate_observed_contigs(
-    a_meta: &VcfMeta,
-    b_meta: &VcfMeta,
-    a_seen: &[String],
-    b_seen: &[String],
-    region_contigs: Option<&[String]>,
-) -> Result<()> {
-    for c in a_seen {
-        if !b_meta.contig_set.is_empty() && !b_meta.contig_set.contains(c) {
-            bail!(
-                "Contig '{c}' present in A records is missing from B's header (require same contigs)"
-            );
+/// Contigs whose VCF header length differs from the reference FASTA's, as
+/// `(contig, vcf_len, fasta_len)` (a sign that the VCF and FASTA are from different builds).
+pub fn contig_length_mismatches(
+    meta: &VcfMeta,
+    fasta_len: impl Fn(&str) -> Option<u64>,
+) -> Vec<(String, u64, u64)> {
+    meta.contigs
+        .iter()
+        .filter_map(|c| {
+            let vcf_len = *meta.contig_lengths.get(c)?;
+            let fa_len = fasta_len(c)?;
+            (vcf_len != fa_len).then(|| (c.clone(), vcf_len, fa_len))
+        })
+        .collect()
+}
+
+/// Contigs observed in A's and B's records, checked as each contig is read so naming
+/// problems fail before the comparison runs to completion.
+#[derive(Debug, Default)]
+pub struct ObservedContigs {
+    a: HashSet<String>,
+    b: HashSet<String>,
+}
+
+impl ObservedContigs {
+    /// Record that `chrom` has records in A (`side_a`) or B. Fails if it is missing from the
+    /// other VCF's header (when that header declares contigs) or if the other VCF's records use
+    /// the `chr`-toggled name.
+    pub fn observe(
+        &mut self,
+        side_a: bool,
+        chrom: &str,
+        a_meta: &VcfMeta,
+        b_meta: &VcfMeta,
+    ) -> Result<()> {
+        let toggled = toggle_chr(chrom);
+        if side_a {
+            if !b_meta.contig_set.is_empty() && !b_meta.contig_set.contains(chrom) {
+                bail!(
+                    "Contig '{chrom}' present in A records is missing from B's header (require same contigs)"
+                );
+            }
+            if self.b.contains(&toggled) {
+                bail!(
+                    "Contig naming mismatch between VCF records: A has '{chrom}' while B has '{toggled}'"
+                );
+            }
+            self.a.insert(chrom.to_string());
+        } else {
+            if !a_meta.contig_set.is_empty() && !a_meta.contig_set.contains(chrom) {
+                bail!(
+                    "Contig '{chrom}' present in B records is missing from A's header (require same contigs)"
+                );
+            }
+            if self.a.contains(&toggled) {
+                bail!(
+                    "Contig naming mismatch between VCF records: A has '{toggled}' while B has '{chrom}'"
+                );
+            }
+            self.b.insert(chrom.to_string());
         }
-        let toggled = toggle_chr(c);
-        if b_seen.iter().any(|bc| bc == &toggled) {
-            bail!(
-                "Contig naming mismatch between VCF records: A has '{c}' while B has '{toggled}'"
-            );
-        }
+        Ok(())
     }
-    for c in b_seen {
-        if !a_meta.contig_set.is_empty() && !a_meta.contig_set.contains(c) {
-            bail!(
-                "Contig '{c}' present in B records is missing from A's header (require same contigs)"
-            );
-        }
-    }
-    if let Some(reg_contigs) = region_contigs {
-        for rc in reg_contigs {
+
+    /// After all records are read: fail if `--region` names a contig only ever seen in records
+    /// under its `chr`-toggled name.
+    pub fn validate_regions(&self, region_contigs: Option<&[String]>) -> Result<()> {
+        let seen = |c: &str| self.a.contains(c) || self.b.contains(c);
+        for rc in region_contigs.unwrap_or_default() {
             let toggled = toggle_chr(rc);
-            let seen_exact = a_seen.iter().any(|c| c == rc) || b_seen.iter().any(|c| c == rc);
-            let seen_toggled =
-                a_seen.iter().any(|c| c == &toggled) || b_seen.iter().any(|c| c == &toggled);
-            if !seen_exact && seen_toggled {
+            if !seen(rc) && seen(&toggled) {
                 bail!(
                     "Contig naming mismatch with --region: region specifies '{rc}' but VCF records use '{toggled}'"
                 );
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 fn toggle_chr(contig: &str) -> String {

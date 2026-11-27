@@ -1249,17 +1249,20 @@ fn test_duplicate_variant_representations_do_not_count_as_both_tp_and_fp_or_fn()
 
     let a_vcf = dir.path().join("a.vcf");
     let b_vcf = dir.path().join("b.vcf");
-    // 1. pos 10:   A has 10:CA>C; B has 10:CA>C AND 19:AA>A (exact match + shifted dup in B) -> 1 TP, 0 FP
-    // 2. pos 115:  A has 115:AA>A; B has 110:CA>C AND 119:AA>A (hap match + shifted dup in B) -> 1 TP, 0 FP
+    // Two het calls of the same indel event in one VCF are merged into a single hom-alt call
+    // (the only diploid reading in which both are that event), so cases 1, 2 and 8 become
+    // genotype mismatches; hom + het (case 7) or PASS + filtered (case 6) copies are duplicates.
+    // 1. pos 10:   A has 10:CA>C 0/1; B has 10:CA>C 0/1 AND 19:AA>A 0/1 (= hom del in B) -> gt_mismatch
+    // 2. pos 115:  A has 115:AA>A 0/1; B has 110:CA>C 0/1 AND 119:AA>A 0/1 (= hom del in B) -> hap_gt_mismatch
     // 3. pos 202:  A has 202:CG>TA; B has 202:CG>TA AND 202:C>T + 203:G>A (MNV + SNPs dup in B) -> 1 TP, 0 FP
     // 4. pos 302:  A has 302:C>T + 303:G>A; B has 302:C>T + 303:G>A AND 302:CG>TA (SNPs + MNV dup in B) -> 2 TP, 0 FP
     // 5. pos 401:  A has 401:ATG>G; B has 401:ATG>G AND 401:A>G + 401:ATG>A (complex indel dup in B) -> 1 TP, 0 FP
     // 6. pos 510:  A has 510:CA>C PASS; B has 510:CA>C LowQual AND 519:AA>A PASS -> 1 TP, 0 FN, 0 FP
     // 7. pos 610:  A has 610:CA>C 0/1; B has 610:CA>C 1/1 AND 619:AA>A 0/1 -> 1 TP, 0 FN, 0 FP
-    // 8. pos 710:  A has 710:CA>C AND 719:AA>A; B has 710:CA>C (dup in A) -> 1 TP, 0 FN
-    // 9. pos 810:  A has 810:CA>C AND 819:AA>A; B has 810:CA>C AND 815:AA>A (dup in BOTH) -> 1 TP, 0 FN, 0 FP
+    // 8. pos 710:  A has 710:CA>C 0/1 AND 719:AA>A 0/1 (= hom del in A); B has 710:CA>C 0/1 -> gt_mismatch
+    // 9. pos 810:  A has 810:CA>C AND 819:AA>A; B has 810:CA>C AND 815:AA>A (hom del in BOTH) -> 1 TP, 0 FN, 0 FP
     // 10. pos 902: A has 902:CG>TA AND 902:C>T + 903:G>A; B has 902:CG>TA (dup in A) -> 1 TP, 0 FN
-    // Total expected: TP(A) = 11, TP(B) = 11, FN = 0, FP = 0, Recall = 1.0000, Precision = 1.0000!
+    // Total expected: genotype TP(A) = TP(B) = 8, FN = FP = 3 (cases 1, 2, 8); allele-level all 11 TP.
     // Deduplicated alternate representations: A = 4 (719, 819, 902:C>T, 903:G>A), B = 9 (19, 119, 202:C>T, 203:G>A, 302:CG>TA, 401:A>G, 401:ATG>A, 510 LowQual, 610 1/1, 815 -> 10 total).
     write_file(
         &a_vcf,
@@ -1330,18 +1333,38 @@ chr1\t902\t.\tCG\tTA\t50\tPASS\t.\tGT:GQ\t0/1:99
         .stdout(predicate::str::contains(
             "Deduplicated alternate representations:** A=4, B=10",
         ))
+        // Genotype-level
+        .stdout(predicate::str::contains(
+            "| ALL | 8 | 8 | 3 | 3 | 0.7273 | 0.7273 | 0.7273 |",
+        ))
+        // Allele-level
         .stdout(predicate::str::contains(
             "| ALL | 11 | 11 | 0 | 0 | 1.0000 | 1.0000 | 1.0000 |",
         ))
         .stdout(predicate::str::contains(
-            "| ALL | 11 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1.0000 |",
+            "| ALL | 8 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0.7273 |",
         ));
 
-    // Only the 3 hap_match clusters (pos 115/110, 510/519, 610/619 -> 6 rows) should appear in TSV;
-    // zero a_only_pass, zero b_only_pass, zero b_only_filt, zero gt_mismatch!
+    // TSV: the genotype mismatches (cases 1, 2, 8) and the hap_match clusters 510/519 and
+    // 610/619; zero a_only_pass, b_only_pass or b_only_filt rows.
     let (_, rows) = parse_tsv(&dir.path().join("dup_reps.variants.tsv"));
-    assert_eq!(rows.len(), 6);
-    assert!(rows.iter().all(|r| r["category"] == "hap_match"));
+    let got: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|r| (r["pos"].as_str(), r["category"].as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("10", "gt_mismatch"),
+            ("110", "hap_gt_mismatch"),
+            ("115", "hap_gt_mismatch"),
+            ("510", "hap_match"),
+            ("519", "hap_match"),
+            ("610", "hap_match"),
+            ("619", "hap_match"),
+            ("710", "gt_mismatch"),
+        ]
+    );
 }
 
 #[test]
@@ -1355,7 +1378,7 @@ fn test_duplicate_representation_edge_cases_and_negative_controls() {
     //   1..20:   hp (pos 10..20)     -> gt_mismatch dup in B: A=0/1, B=1/1 at 10 AND 1/1 at 19
     // 101..120:  hp (pos 110..120)   -> 2bp del TP + duplicated 1bp del FP in B (must keep 1 FP, not match 2bp!)
     // 201..220:  acgt20 (pos 202..3) -> genuine overlapping FP: A=202:C>T, B=202:C>T + 202:CG>TA (must keep FP!)
-    // 301..320:  hp (pos 310..320)   -> dipcall trans-het HomAlt: A=310:CA>C 1/1, B=310:CA>C 0/1 + 319:AA>A 0/1 (must HapMatch!)
+    // 301..320:  hp (pos 310..320)   -> dipcall trans-het HomAlt: A=310:CA>C 1/1, B=310:CA>C 0/1 + 319:AA>A 0/1 (must match!)
     // 401..420:  hp (pos 410..420)   -> unmatched shifted dup in B only (A empty): must count as 1 FP (not 2)
     // 501..520:  acgt20 (pos 502..3) -> unmatched MNV + SNPs in B only (A empty): must deduplicate MNV -> 2 SNPs
     let seq = format!(
@@ -1407,18 +1430,18 @@ chr1\t503\t.\tG\tA\t50\tPASS\t.\tGT:GQ\t0/1:90
 
     // Expected accounting:
     // - pos 10:   gt_mismatch (1 A, 1 B); 19:AA>A deduplicated -> allele TP=1, allele FP=0!
-    // - pos 110:  110:CAA>C SharedPass (1 A, 1 B); 110:CA>C stays b_only_pass (1 FP); 119:AA>A deduplicated
+    // - pos 110:  110:CAA>C SharedPass (1 A, 1 B); 110:CA>C + 119:AA>A merge into one hom b_only_pass (1 FP)
     // - pos 202:  202:C>T SharedPass (1 A, 1 B); 202:CG>TA stays b_only_pass (1 FP)
-    // - pos 310:  310:CA>C (1/1) HapMatch with 310:CA>C (0/1) + 319:AA>A (0/1) (1 A, 2 B)
-    // - pos 410:  410:CA>C stays b_only_pass (1 FP, higher GQ=95); 419:AA>A deduplicated
+    // - pos 310:  B's 310:CA>C (0/1) + 319:AA>A (0/1) merge into 310:CA>C 1/1 -> SharedPass (1 A, 1 B)
+    // - pos 410:  410:CA>C + 419:AA>A merge into one hom b_only_pass at 410 (1 FP, higher GQ=95)
     // - pos 502:  502:C>T + 503:G>A stay b_only_pass (2 FP); 502:CG>TA deduplicated
     //
     // Totals:
-    //   Genotype TP (A) = 3 (110, 202, 310), TP (B) = 4 (110, 202, 310, 319)
+    //   Genotype TP (A) = TP (B) = 3 (110, 202, 310)
     //   GtMismatch = 1 (pos 10)
     //   A-only PASS = 0, B-only PASS = 5 (110:CA>C, 202:CG>TA, 410:CA>C, 502:C>T, 503:G>A)
-    //   Genotype FN = 1, FP = 6; Allele TP (A) = 4, TP (B) = 5, FN = 0, FP = 5
-    //   Deduplicated alternate representations: A=0, B=4 (19, 119, 419, 502:CG>TA)
+    //   Genotype FN = 1, FP = 6; Allele TP (A) = TP (B) = 4, FN = 0, FP = 5
+    //   Deduplicated alternate representations: A=0, B=5 (19, 119, 319, 419, 502:CG>TA)
     let prefix = dir.path().join("edge_cases");
     Command::cargo_bin("vcfcmp")
         .unwrap()
@@ -1434,15 +1457,15 @@ chr1\t503\t.\tG\tA\t50\tPASS\t.\tGT:GQ\t0/1:90
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "Deduplicated alternate representations:** A=0, B=4",
+            "Deduplicated alternate representations:** A=0, B=5",
         ))
-        // Genotype-level: TP(A)=3, TP(B)=4, FN=1, FP=6
-        .stdout(predicate::str::contains("| ALL | 3 | 4 | 1 | 6 |"))
-        // Allele-level: TP(A)=4, TP(B)=5, FN=0, FP=5
-        .stdout(predicate::str::contains("| ALL | 4 | 5 | 0 | 5 |"))
-        // Breakdown: GT= 3/4, GT Mismatch 1, A-only 0, B-only 5
+        // Genotype-level: TP(A)=TP(B)=3, FN=1, FP=6
+        .stdout(predicate::str::contains("| ALL | 3 | 3 | 1 | 6 |"))
+        // Allele-level: TP(A)=TP(B)=4, FN=0, FP=5
+        .stdout(predicate::str::contains("| ALL | 4 | 4 | 0 | 5 |"))
+        // Breakdown: GT= 3, GT Mismatch 1, A-only 0, B-only 5
         .stdout(predicate::str::contains(
-            "| ALL | 3/4 | 1 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |",
+            "| ALL | 3 | 1 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |",
         ));
 
     let (_, rows) = parse_tsv(&dir.path().join("edge_cases.variants.tsv"));
@@ -1461,4 +1484,173 @@ chr1\t503\t.\tG\tA\t50\tPASS\t.\tGT:GQ\t0/1:90
             ("503", "G", "A"),
         ]
     );
+}
+
+#[test]
+fn test_haploid_vs_het_representations_and_bed_path_with_colon() {
+    let dir = tempdir().unwrap();
+    let fa = dir.path().join("ref.fa");
+    // 1-based: 1..20 ACGT x5; MNV / SNPs at 2..3 ("CG").
+    write_file(&fa, &format!(">chr1\n{}\n", "ACGT".repeat(5)));
+    let header = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=20>
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+";
+    let a_vcf = dir.path().join("a.vcf");
+    let b_vcf = dir.path().join("b.vcf");
+    write_file(&a_vcf, &format!("{header}chr1\t2\t.\tCG\tTA\t50\tPASS\t.\tGT\t1\n"));
+    write_file(
+        &b_vcf,
+        &format!(
+            "{header}chr1\t2\t.\tC\tT\t50\tPASS\t.\tGT\t0/1\nchr1\t3\t.\tG\tA\t50\tPASS\t.\tGT\t0/1\n"
+        ),
+    );
+    // A BED file whose path contains ':' must be read as a file, not as a region string.
+    let bed = dir.path().join("panel:v1.bed");
+    write_file(&bed, "chr1\t0\t20\n");
+
+    let prefix = dir.path().join("haploid");
+    Command::cargo_bin("vcfcmp")
+        .unwrap()
+        .args([
+            "snpindel",
+            "--prefix",
+            prefix.to_str().unwrap(),
+            "--fasta",
+            fa.to_str().unwrap(),
+            "--region",
+            bed.to_str().unwrap(),
+            a_vcf.to_str().unwrap(),
+            b_vcf.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        // Genotype-level: no TP; allele-level: A's MNV matches B's two SNPs.
+        .stdout(predicate::str::contains("| ALL | 0 | 0 | 1 | 2 |"))
+        .stdout(predicate::str::contains("| ALL | 1 | 2 | 0 | 0 |"));
+
+    let (_, rows) = parse_tsv(&dir.path().join("haploid.variants.tsv"));
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|r| r["category"] == "hap_gt_mismatch"));
+}
+
+#[test]
+fn test_equivalent_indel_merge_respects_region_boundary() {
+    let dir = tempdir().unwrap();
+    let fa = dir.path().join("ref.fa");
+    // 1-based: 1..10 C's, 11..20 A's, then a spacer. --region chr1:1-12 cuts the A run.
+    write_file(&fa, &format!(">chr1\nCCCCCCCCCCAAAAAAAAAA{}\n", "ACGT".repeat(20)));
+    let header = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=100>
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
+##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype Quality\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+";
+    let a_vcf = dir.path().join("a.vcf");
+    let b_vcf = dir.path().join("b.vcf");
+    // A: the same 1bp deletion placed inside (10) and outside (19, higher GQ) the region.
+    write_file(
+        &a_vcf,
+        &format!(
+            "{header}chr1\t10\t.\tCA\tC\t50\tPASS\t.\tGT:GQ\t0/1:50\nchr1\t19\t.\tAA\tA\t50\tPASS\t.\tGT:GQ\t0/1:99\n"
+        ),
+    );
+    // B: two placements of that deletion, both outside the region.
+    write_file(
+        &b_vcf,
+        &format!(
+            "{header}chr1\t15\t.\tAA\tA\t50\tPASS\t.\tGT:GQ\t0/1:99\nchr1\t19\t.\tAA\tA\t50\tPASS\t.\tGT:GQ\t0/1:80\n"
+        ),
+    );
+
+    let prefix = dir.path().join("boundary");
+    Command::cargo_bin("vcfcmp")
+        .unwrap()
+        .args([
+            "snpindel",
+            "--prefix",
+            prefix.to_str().unwrap(),
+            "--fasta",
+            fa.to_str().unwrap(),
+            "--region",
+            "chr1:1-12",
+            a_vcf.to_str().unwrap(),
+            b_vcf.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        // Out-of-region duplicates are neither merged nor counted.
+        .stdout(predicate::str::contains("Deduplicated alternate representations").not());
+
+    // The in-region placement must not be evicted in favour of the out-of-region one.
+    let (_, rows) = parse_tsv(&dir.path().join("boundary.variants.tsv"));
+    let got: Vec<(&str, &str, &str)> = rows
+        .iter()
+        .map(|r| (r["pos"].as_str(), r["category"].as_str(), r["a_gt"].as_str()))
+        .collect();
+    assert_eq!(got, vec![("10", "a_only_pass", "0/1")]);
+}
+
+#[test]
+fn test_equivalent_indel_merge_is_symmetric_and_ignores_dropped_filtered_copies() {
+    let dir = tempdir().unwrap();
+    let fa = dir.path().join("ref.fa");
+    // 1-based: 1..10 C's, 11..20 A's. 10:CA>C, 15:AA>A and 19:AA>A are the same 1bp deletion.
+    write_file(&fa, &format!(">chr1\nCCCCCCCCCCAAAAAAAAAA{}\n", "ACGT".repeat(20)));
+    let header = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=100>
+##FILTER=<ID=LowQual,Description=\"Low quality\">
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
+##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype Quality\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+";
+    let rec = |pos: u32, r: &str, a: &str, filt: &str, gt: &str, gq: u32| {
+        format!("chr1\t{pos}\t.\t{r}\t{a}\t50\t{filt}\t.\tGT:GQ\t{gt}:{gq}\n")
+    };
+    let cases = [
+        (
+            // B's two hets merge to hom-alt, matching A's hom (not A's contradictory het copy).
+            "upgrade",
+            rec(10, "CA", "C", "PASS", "1/1", 50) + &rec(19, "AA", "A", "PASS", "0/1", 90),
+            rec(15, "AA", "A", "PASS", "0/1", 99) + &rec(19, "AA", "A", "PASS", "0/1", 99),
+            vec!["hap_match", "hap_match"],
+        ),
+        (
+            // B's filtered 1/1 copy is dropped, so it must not steer A away from 10:CA>C 0/1.
+            "filtered",
+            rec(10, "CA", "C", "PASS", "0/1", 50) + &rec(19, "AA", "A", "PASS", "1/1", 90),
+            rec(10, "CA", "C", "PASS", "0/1", 99) + &rec(19, "AA", "A", "LowQual", "1/1", 99),
+            vec![],
+        ),
+    ];
+    for (name, x, y, want_categories) in cases {
+        let (x_vcf, y_vcf) = (dir.path().join(format!("{name}_x.vcf")), dir.path().join(format!("{name}_y.vcf")));
+        write_file(&x_vcf, &format!("{header}{x}"));
+        write_file(&y_vcf, &format!("{header}{y}"));
+        for (a_vcf, b_vcf, order) in [(&x_vcf, &y_vcf, "xy"), (&y_vcf, &x_vcf, "yx")] {
+            let prefix = dir.path().join(format!("{name}_{order}"));
+            Command::cargo_bin("vcfcmp")
+                .unwrap()
+                .args([
+                    "snpindel",
+                    "--prefix",
+                    prefix.to_str().unwrap(),
+                    "--fasta",
+                    fa.to_str().unwrap(),
+                    a_vcf.to_str().unwrap(),
+                    b_vcf.to_str().unwrap(),
+                ])
+                .assert()
+                .success()
+                // One genotype-level TP on each side, no FN/FP, whichever VCF is A.
+                .stdout(predicate::str::contains("| ALL | 1 | 1 | 0 | 0 | 1.0000 | 1.0000 | 1.0000 |"));
+            let (_, rows) = parse_tsv(&dir.path().join(format!("{name}_{order}.variants.tsv")));
+            let got: Vec<&str> = rows.iter().map(|r| r["category"].as_str()).collect();
+            assert_eq!(got, want_categories, "case {name}, order {order}");
+        }
+    }
 }

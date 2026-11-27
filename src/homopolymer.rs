@@ -10,10 +10,6 @@
 //! - Pure insertions (cut point `p = e_start == e_end` between base `p - 1` and base `p`):
 //!   `0` if `h_start <= p <= h_end`, else `h_start - p` (left) or `p - h_end` (right).
 
-use std::collections::{HashMap, HashSet};
-
-use rust_htslib::faidx;
-
 use crate::compare::DiscordantVariant;
 use crate::variant::VariantKey;
 
@@ -23,137 +19,36 @@ pub const DEFAULT_HOMOPOLYMER_MIN_LEN: u64 = 5;
 /// Maximum distance (bp) searched on each side of a variant before reporting `None` (`.`).
 pub const MAX_HOMOPOLYMER_SEARCH_BP: u64 = 50_000;
 
-const INITIAL_SEARCH_RADIUS: u64 = 512;
-const CHUNK_LEFT_PAD: u64 = 4_096;
-const CHUNK_RIGHT_PAD: u64 = 65_536;
-
-/// Populate `dist_to_homopolymer` on all emitted discordant variants using `reader`.
+/// Populate `dist_to_homopolymer` on the emitted discordant variants of one contig, given the
+/// contig's full uppercased reference sequence.
 pub fn annotate_homopolymer_distance(
     variants: &mut [DiscordantVariant],
-    reader: &faidx::Reader,
-    fasta_contigs: &HashSet<String>,
+    seq: &[u8],
     min_len: u64,
     include_filtered: bool,
 ) {
-    let mut by_contig: HashMap<String, Vec<usize>> = HashMap::new();
-    for (idx, v) in variants.iter().enumerate() {
-        if v.category.should_emit(include_filtered) {
-            by_contig.entry(v.chrom.clone()).or_default().push(idx);
-        }
-    }
-
-    for (chrom, mut indices) in by_contig {
-        if !fasta_contigs.contains(&chrom) {
-            continue;
-        }
-        let seq_len = reader.fetch_seq_len(&chrom);
-        if seq_len == 0 {
-            continue;
-        }
-
-        // Ascending order maximizes reuse of the sliding FASTA chunk cache.
-        indices.sort_unstable_by_key(|&i| variants[i].key.pos);
-
-        let mut cache = FastaChunkCache::new(reader, &chrom, seq_len);
-        for idx in indices {
-            variants[idx].dist_to_homopolymer =
-                cache.distance_to_homopolymer(&variants[idx].key, min_len);
-        }
+    for v in variants
+        .iter_mut()
+        .filter(|v| v.category.should_emit(include_filtered))
+    {
+        v.dist_to_homopolymer = distance_to_homopolymer(seq, &v.key, min_len);
     }
 }
 
-struct FastaChunkCache<'a> {
-    reader: &'a faidx::Reader,
-    chrom: &'a str,
-    seq_len: u64,
-    chunk_start: u64,
-    chunk_end: u64,
-    seq: Vec<u8>,
-}
-
-impl<'a> FastaChunkCache<'a> {
-    fn new(reader: &'a faidx::Reader, chrom: &'a str, seq_len: u64) -> Self {
-        Self {
-            reader,
-            chrom,
-            seq_len,
-            chunk_start: 0,
-            chunk_end: 0,
-            seq: Vec::new(),
-        }
+/// Distance from `key`'s minimal edit to the nearest homopolymer of length `>= min_len` in the
+/// uppercased contig sequence `seq` (see module docs for semantics).
+fn distance_to_homopolymer(seq: &[u8], key: &VariantKey, min_len: u64) -> Option<u64> {
+    let (e_start, e_end, _) = key.minimal_edit();
+    if seq.is_empty() || e_end > seq.len() as u64 {
+        return None;
     }
-
-    fn ensure_window(&mut self, req_start: u64, req_end: u64) -> bool {
-        if req_start >= self.chunk_start && req_end <= self.chunk_end && !self.seq.is_empty() {
-            return true;
-        }
-        let new_start = req_start.saturating_sub(CHUNK_LEFT_PAD);
-        let new_end = req_end.saturating_add(CHUNK_RIGHT_PAD).min(self.seq_len);
-        if new_start >= new_end {
-            return false;
-        }
-        // rust-htslib faidx::Reader::fetch_seq uses 0-based inclusive start..=end.
-        let Ok(raw) = self
-            .reader
-            .fetch_seq(self.chrom, new_start as usize, (new_end - 1) as usize)
-        else {
-            return false;
-        };
-        if raw.len() as u64 != new_end - new_start {
-            return false;
-        }
-        self.seq.clear();
-        self.seq.extend(raw.iter().map(u8::to_ascii_uppercase));
-        self.chunk_start = new_start;
-        self.chunk_end = new_end;
-        true
-    }
-
-    fn distance_to_homopolymer(&mut self, key: &VariantKey, min_len: u64) -> Option<u64> {
-        let min_len = min_len.max(2);
-        let (e_start, e_end, _) = key.minimal_edit();
-        if self.seq_len == 0 || e_end > self.seq_len {
-            return None;
-        }
-
-        let mut radius = INITIAL_SEARCH_RADIUS.min(MAX_HOMOPOLYMER_SEARCH_BP);
-        loop {
-            let need_start = e_start.saturating_sub(radius.saturating_add(min_len));
-            let need_end = e_end
-                .saturating_add(radius.saturating_add(min_len))
-                .min(self.seq_len);
-            if !self.ensure_window(need_start, need_end) {
-                return None;
-            }
-
-            let avail_left = if self.chunk_start == 0 {
-                u64::MAX
-            } else {
-                (e_start - self.chunk_start).saturating_sub(min_len)
-            };
-            let avail_right = if self.chunk_end == self.seq_len {
-                u64::MAX
-            } else {
-                (self.chunk_end - e_end).saturating_sub(min_len)
-            };
-            let max_verified = avail_left.min(avail_right).min(MAX_HOMOPOLYMER_SEARCH_BP);
-
-            match search_in_slice(
-                &self.seq,
-                self.chunk_start,
-                e_start,
-                e_end,
-                min_len as usize,
-                MAX_HOMOPOLYMER_SEARCH_BP,
-            ) {
-                Some(d) if d <= max_verified => return Some(d),
-                // Found a homopolymer on one side beyond the opposite chunk edge; expand to `d`.
-                Some(d) => radius = d,
-                None if max_verified >= MAX_HOMOPOLYMER_SEARCH_BP => return None,
-                None => radius = radius.saturating_mul(4).min(MAX_HOMOPOLYMER_SEARCH_BP),
-            }
-        }
-    }
+    search_in_slice(
+        seq,
+        e_start,
+        e_end,
+        min_len.max(2) as usize,
+        MAX_HOMOPOLYMER_SEARCH_BP,
+    )
 }
 
 #[inline]
@@ -178,18 +73,17 @@ fn run_bounds(seq: &[u8], idx: usize) -> (usize, usize) {
     (s, e)
 }
 
-/// Search uppercase `seq` covering `[win_start, win_start + seq.len())` for the nearest
+/// Search uppercase contig sequence `seq` for the nearest
 /// homopolymer of length `>= min_len` within `max_dist` of `[e_start, e_end)`.
 fn search_in_slice(
     seq: &[u8],
-    win_start: u64,
     e_start: u64,
     e_end: u64,
     min_len: usize,
     max_dist: u64,
 ) -> Option<u64> {
-    let lo = (e_start - win_start) as usize;
-    let hi = (e_end - win_start) as usize;
+    let lo = e_start as usize;
+    let hi = e_end as usize;
     let is_ins = lo == hi;
     let adj = u64::from(!is_ins);
 
@@ -219,7 +113,7 @@ fn search_in_slice(
     let mut left = None;
     let mut i = lo;
     while i > 0 {
-        let d = e_start - (win_start + i as u64) + adj;
+        let d = e_start - i as u64 + adj;
         if d > max_dist {
             break;
         }
@@ -247,7 +141,7 @@ fn search_in_slice(
     let limit = left.map_or(max_dist, |l| (l - 1).min(max_dist));
     let mut i = hi;
     while i < seq.len() {
-        let d = (win_start + i as u64) - e_end + adj;
+        let d = i as u64 - e_end + adj;
         if d > limit {
             break;
         }
@@ -272,8 +166,6 @@ fn search_in_slice(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use tempfile::tempdir;
 
     fn vk(pos: u64, r: &str, a: &str) -> VariantKey {
         VariantKey {
@@ -284,12 +176,7 @@ mod tests {
     }
 
     fn dist_on_seq(seq: &str, key: &VariantKey, min_len: u64) -> Option<u64> {
-        let dir = tempdir().unwrap();
-        let fa = dir.path().join("ref.fa");
-        fs::write(&fa, format!(">chr1\n{seq}\n")).unwrap();
-        let reader = faidx::Reader::from_path(&fa).unwrap();
-        let mut cache = FastaChunkCache::new(&reader, "chr1", seq.len() as u64);
-        cache.distance_to_homopolymer(key, min_len)
+        distance_to_homopolymer(seq.to_ascii_uppercase().as_bytes(), key, min_len)
     }
 
     #[test]
@@ -334,23 +221,17 @@ mod tests {
     }
 
     #[test]
-    fn test_window_expansion_across_chunks() {
-        // Place a homopolymer 10,000 bp to the right (past CHUNK_LEFT_PAD) and a second variant
-        // past CHUNK_RIGHT_PAD to exercise both expansion and cache refill.
-        let mut bytes = b"ACGT".repeat(20_000); // 80,000 bp ending in 'T', no homopolymers
+    fn test_distant_homopolymers_and_search_limit() {
+        let mut bytes = b"ACGT".repeat(20_000); // 80,000 bp, no homopolymers
         bytes[12_000..12_005].copy_from_slice(b"CCCCC");
         bytes[75_000..75_005].copy_from_slice(b"GGGGG");
-        let seq = std::str::from_utf8(&bytes).unwrap();
-
-        let dir = tempdir().unwrap();
-        let fa = dir.path().join("ref.fa");
-        fs::write(&fa, format!(">chr1\n{seq}\n")).unwrap();
-        let reader = faidx::Reader::from_path(&fa).unwrap();
-        let mut cache = FastaChunkCache::new(&reader, "chr1", seq.len() as u64);
-
         // 12000 - 2001 + 1 = 10000
-        assert_eq!(cache.distance_to_homopolymer(&vk(2_000, "A", "G"), 5), Some(10_000));
-        // 75000 - 70001 + 1 = 5000 (triggers chunk refill)
-        assert_eq!(cache.distance_to_homopolymer(&vk(70_000, "A", "G"), 5), Some(5_000));
+        assert_eq!(distance_to_homopolymer(&bytes, &vk(2_000, "A", "G"), 5), Some(10_000));
+        // 75000 - 70001 + 1 = 5000
+        assert_eq!(distance_to_homopolymer(&bytes, &vk(70_000, "A", "G"), 5), Some(5_000));
+        // Nearest homopolymer is > MAX_HOMOPOLYMER_SEARCH_BP away on both sides.
+        let mut far = b"ACGT".repeat(40_000);
+        far[0..5].copy_from_slice(b"TTTTT");
+        assert_eq!(distance_to_homopolymer(&far, &vk(80_000, "A", "G"), 5), None);
     }
 }

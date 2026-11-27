@@ -15,10 +15,11 @@ pub struct RegionSet {
 
 impl RegionSet {
     /// Parse `--region` argument:
-    /// - If it contains `:`, parse as 1-based inclusive region string(s) (comma-separated).
-    /// - Otherwise, parse as a 0-based half-open BED file (plain `.bed` or `.bed.gz`).
+    /// - If it names an existing file, parse as a 0-based half-open BED file (`.bed` / `.bed.gz`).
+    /// - Else if it contains `:`, parse as 1-based inclusive region string(s) (comma-separated).
+    /// - Otherwise, treat it as a BED path (and report that it cannot be opened).
     pub fn from_arg(spec: &str) -> Result<Self> {
-        if spec.contains(':') {
+        if !Path::new(spec).is_file() && spec.contains(':') {
             Self::from_region_string(spec)
         } else {
             Self::from_bed_file(Path::new(spec))

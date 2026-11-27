@@ -9,11 +9,7 @@
 //! cluster size outside of genuinely ambiguous repeat regions.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::rc::Rc;
-
-use anyhow::{Context, Result};
-use rust_htslib::faidx;
 
 use crate::variant::{GenotypeClass, VariantKey, is_symbolic};
 
@@ -109,26 +105,11 @@ pub struct HaplotypeSummary {
     pub unevaluated_b_variants: usize,
 }
 
-/// Build the set of sequence names present in an indexed FASTA once up front.
-/// Required because `rust-htslib::faidx::Reader::fetch_seq` does not check for a NULL pointer
-/// when a contig is missing from the `.fai` index.
-pub fn fasta_seq_names(reader: &faidx::Reader) -> HashSet<String> {
-    let n = reader.n_seqs();
-    let mut names = HashSet::with_capacity(n as usize);
-    for i in 0..n {
-        if let Ok(name) = reader.seq_name(i as i32) {
-            names.insert(name);
-        }
-    }
-    names
-}
-
-/// Reconcile discordant variants on a single contig using an already-opened indexed FASTA
-/// reader and its precomputed sequence-name set.
-pub fn reconcile_contig_with_reader(
-    reader: &faidx::Reader,
-    fasta_contigs: &HashSet<String>,
+/// Reconcile discordant variants on a single contig given its full uppercased reference
+/// sequence (`None` if the contig is absent from the FASTA).
+pub fn reconcile_contig(
     chrom: &str,
+    seq: Option<&[u8]>,
     a_vars: &[HapVariant],
     b_vars: &[HapVariant],
     mode: MatchMode,
@@ -140,20 +121,18 @@ pub fn reconcile_contig_with_reader(
         return Vec::new();
     }
 
-    if !fasta_contigs.contains(chrom) {
+    let Some(seq) = seq else {
         if !summary.contigs_missing_in_fasta.iter().any(|c| c == chrom) {
             summary.contigs_missing_in_fasta.push(chrom.to_string());
         }
         summary.unevaluated_a_variants += a_vars.len();
         summary.unevaluated_b_variants += b_vars.len();
         return Vec::new();
-    }
+    };
 
-    let seq_len = reader.fetch_seq_len(chrom);
+    let seq_len = seq.len() as u64;
     let flex = |vars: &[HapVariant]| -> Vec<(u64, u64)> {
-        vars.iter()
-            .map(|v| flex_span(reader, chrom, seq_len, &v.key))
-            .collect()
+        vars.iter().map(|v| flex_span(seq, &v.key)).collect()
     };
     let (a_spans, b_spans) = (flex(a_vars), flex(b_vars));
     let mut matches = Vec::new();
@@ -184,26 +163,13 @@ pub fn reconcile_contig_with_reader(
             skip(summary);
             continue;
         }
-
-        // rust-htslib faidx::Reader::fetch_seq uses 0-based inclusive start..=end.
-        // Safe because we verified `chrom` is in `fasta_contigs` and `ref_start < ref_end <= seq_len`.
-        let Ok(raw_seq) = reader.fetch_seq(chrom, ref_start as usize, (ref_end - 1) as usize) else {
-            summary.clusters_skipped_out_of_bounds += 1;
-            skip(summary);
-            continue;
-        };
-        let ref_seq: Vec<u8> = raw_seq.iter().map(|b| b.to_ascii_uppercase()).collect();
-        if ref_seq.len() != (ref_end - ref_start) as usize {
-            summary.clusters_skipped_out_of_bounds += 1;
-            skip(summary);
-            continue;
-        }
+        let ref_seq = &seq[ref_start as usize..ref_end as usize];
 
         match reconcile_cluster_with_ref_outcome(
             &cluster_a,
             &cluster_b,
             ref_start,
-            &ref_seq,
+            ref_seq,
             mode,
             MAX_STATES_PER_STEP,
         ) {
@@ -226,25 +192,6 @@ pub fn reconcile_contig_with_reader(
     }
 
     matches
-}
-
-/// Reconcile discordant variants on a single contig using an indexed reference FASTA path.
-#[allow(dead_code)]
-pub fn reconcile_contig_with_fasta(
-    fasta_path: &Path,
-    chrom: &str,
-    a_vars: &[HapVariant],
-    b_vars: &[HapVariant],
-    mode: MatchMode,
-    summary: &mut HaplotypeSummary,
-) -> Result<Vec<HaplotypeMatch>> {
-    let reader = faidx::Reader::from_path(fasta_path).with_context(|| {
-        format!("Failed to open indexed FASTA {:?} for haplotype matching", fasta_path)
-    })?;
-    let seq_names = fasta_seq_names(&reader);
-    Ok(reconcile_contig_with_reader(
-        &reader, &seq_names, chrom, a_vars, b_vars, mode, summary,
-    ))
 }
 
 /// Genotype-mode matching on a single cluster given its reference sequence slice
@@ -543,9 +490,14 @@ impl JointSearch<'_> {
         match pv.var.gt {
             GenotypeClass::HomAlt => &[0b11],
             GenotypeClass::Het => &[0b01, 0b10],
-            // Haploid calls (e.g. male chrX) inside a diploid cluster occupy one haplotype.
-            GenotypeClass::HaploidAlt | GenotypeClass::SiteOnly => &[0b01],
-            GenotypeClass::HalfCall | GenotypeClass::Polyploid { .. } => &[],
+            GenotypeClass::SiteOnly => &[0b01],
+            // A haploid call inside a diploid cluster cannot match genotype-aware: placing it on
+            // one haplotype would make it indistinguishable from a het (an exact-key `1` vs `0/1`
+            // is a `gt_mismatch`, so alternate representations must not become `hap_match`).
+            // It is still matched by the allele-level pass.
+            GenotypeClass::HaploidAlt
+            | GenotypeClass::HalfCall
+            | GenotypeClass::Polyploid { .. } => &[],
         }
     }
 
@@ -795,130 +747,113 @@ impl JointSearch<'_> {
     }
 }
 
-/// Largest reference padding used when measuring how far an indel can slide in a repeat.
-const MAX_FLEX_PAD: u64 = 16_384;
+/// Maximum distance (bp) an indel is slid in each direction when measuring its repeat context.
+const MAX_SLIDE_BP: u64 = 16_384;
 
-/// Slide a pure deletion or pure insertion across identical repeat context in `reader`.
+/// Slide a pure deletion or pure insertion across identical repeat context in `seq`.
 /// Returns `(lo, hi, ref_matches)` where `[lo, hi)` is the full slide interval and `ref_matches`
-/// indicates whether `key.ref_allele` matched the FASTA sequence.
+/// indicates whether `key.ref_allele` matched the reference. `None` if the key is out of bounds.
 fn slide_indel(
-    reader: &faidx::Reader,
-    chrom: &str,
-    seq_len: u64,
+    seq: &[u8],
     key: &VariantKey,
     e_start: u64,
     e_end: u64,
     repl: &[u8],
 ) -> Option<(u64, u64, bool)> {
-    let is_del = repl.is_empty();
+    let seq_len = seq.len() as u64;
     let (key_s, key_e) = key.span();
-    let mut pad: u64 = 256;
-    loop {
-        let win_start = e_start.min(key_s).saturating_sub(pad);
-        let win_end = e_end.max(key_e).saturating_add(pad).min(seq_len);
-        if win_end <= win_start || e_end > win_end || key_e > win_end {
-            return None;
-        }
-        // Safe: callers verified `chrom` is in the FASTA and the window lies within `seq_len`.
-        let raw = reader
-            .fetch_seq(chrom, win_start as usize, (win_end - 1) as usize)
-            .ok()?;
-        if raw.len() as u64 != win_end - win_start {
-            return None;
-        }
-        let r: Vec<u8> = raw.iter().map(u8::to_ascii_uppercase).collect();
-        let ref_ok = &r[(key_s - win_start) as usize..(key_e - win_start) as usize]
-            == key.ref_allele.as_bytes();
-        let at = |p: u64| r[(p - win_start) as usize];
-        let (lo, hi) = if is_del {
-            // Deleting [s, e) equals deleting [s+1, e+1) iff ref[s] == ref[e].
-            let (mut s, mut e) = (e_start, e_end);
-            while e < win_end && at(s) == at(e) {
-                s += 1;
-                e += 1;
-            }
-            let hi = e;
-            let (mut s, mut e) = (e_start, e_end);
-            while s > win_start && at(s - 1) == at(e - 1) {
-                s -= 1;
-                e -= 1;
-            }
-            (s, hi)
-        } else {
-            // Inserting I before ref[i] equals inserting rot(I) before ref[i+1] iff ref[i] == I[0].
-            let n = repl.len();
-            let (mut i, mut k) = (e_start, 0usize);
-            while i < win_end && at(i) == repl[k % n] {
-                i += 1;
-                k += 1;
-            }
-            let hi = i;
-            let (mut i, mut k) = (e_start, 0usize);
-            while i > win_start && at(i - 1) == repl[n - 1 - (k % n)] {
-                i -= 1;
-                k += 1;
-            }
-            (i, hi)
-        };
-        let hit_edge = (lo == win_start && win_start > 0) || (hi == win_end && win_end < seq_len);
-        if hit_edge && pad < MAX_FLEX_PAD {
-            pad *= 4;
-            continue;
-        }
-        return Some((lo, hi, ref_ok));
+    if key_e > seq_len || e_end > seq_len {
+        return None;
     }
+    let ref_ok = &seq[key_s as usize..key_e as usize] == key.ref_allele.as_bytes();
+    let at = |p: u64| seq[p as usize];
+    let min_pos = e_start.saturating_sub(MAX_SLIDE_BP);
+    let max_pos = e_end.saturating_add(MAX_SLIDE_BP).min(seq_len);
+    let (lo, hi) = if repl.is_empty() {
+        // Deleting [s, e) equals deleting [s+1, e+1) iff ref[s] == ref[e].
+        let (mut s, mut e) = (e_start, e_end);
+        while e < max_pos && at(s) == at(e) {
+            s += 1;
+            e += 1;
+        }
+        let hi = e;
+        let (mut s, mut e) = (e_start, e_end);
+        while s > min_pos && at(s - 1) == at(e - 1) {
+            s -= 1;
+            e -= 1;
+        }
+        (s, hi)
+    } else {
+        // Inserting I before ref[i] equals inserting rot(I) before ref[i+1] iff ref[i] == I[0].
+        let n = repl.len();
+        let (mut i, mut k) = (e_start, 0usize);
+        while i < max_pos && at(i) == repl[k % n] {
+            i += 1;
+            k += 1;
+        }
+        let hi = i;
+        let (mut i, mut k) = (e_start, 0usize);
+        while i > min_pos && at(i - 1) == repl[n - 1 - (k % n)] {
+            i -= 1;
+            k += 1;
+        }
+        (i, hi)
+    };
+    Some((lo, hi, ref_ok))
+}
+
+/// `(e_start, e_end, repl)` of `key`'s minimal edit if it is a pure insertion or deletion.
+fn pure_indel_edit(key: &VariantKey) -> Option<(u64, u64, &[u8])> {
+    if is_symbolic(&key.alt_allele) || key.ref_allele.is_empty() || key.alt_allele.is_empty() {
+        return None;
+    }
+    let (s, e, repl) = key.minimal_edit();
+    let is_del = repl.is_empty() && e > s;
+    let is_ins = s == e && !repl.is_empty();
+    (is_del || is_ins).then_some((s, e, repl))
 }
 
 /// Reference interval an indel can slide across without changing the haplotype it produces
 /// (e.g. the whole repeat for an indel inside an STR), padded by one anchor base on each side.
 /// Non-indels return their own span. Clustering on this interval keeps differently placed
 /// copies of the same indel in a long repeat in one cluster, however far apart they are.
-pub(crate) fn flex_span(
-    reader: &faidx::Reader,
-    chrom: &str,
-    seq_len: u64,
-    key: &VariantKey,
-) -> (u64, u64) {
+pub(crate) fn flex_span(seq: &[u8], key: &VariantKey) -> (u64, u64) {
     let span = key.span();
-    if is_symbolic(&key.alt_allele) {
+    let Some((e_start, e_end, repl)) = pure_indel_edit(key) else {
         return span;
-    }
-    let (e_start, e_end, repl) = key.minimal_edit();
-    let is_pure_indel =
-        (repl.is_empty() && e_end > e_start) || (e_start == e_end && !repl.is_empty());
-    if !is_pure_indel {
-        return span;
-    }
-    match slide_indel(reader, chrom, seq_len, key, e_start, e_end, repl) {
-        Some((lo, hi, _)) => (lo.saturating_sub(1).min(span.0), (hi + 1).min(seq_len).max(span.1)),
+    };
+    match slide_indel(seq, key, e_start, e_end, repl) {
+        Some((lo, hi, _)) => (
+            lo.saturating_sub(1).min(span.0),
+            (hi + 1).min(seq.len() as u64).max(span.1),
+        ),
         None => span,
     }
+}
+
+/// True if `key` is a pure insertion or deletion, i.e. other placements of it (shifted within
+/// a repeat) can produce the same haplotype.
+pub(crate) fn is_pure_indel(key: &VariantKey) -> bool {
+    pure_indel_edit(key).is_some()
 }
 
 /// Canonical (maximally left-shifted) minimal edit `(start, end, repl)` for a single variant.
 /// Two non-symbolic single variants produce the exact same mutated haplotype on the reference
 /// iff they have the same canonical edit. Returns `None` for symbolic/no-op alleles,
-/// out-of-bounds keys, or when an indel's REF does not match the FASTA sequence.
-pub(crate) fn canonical_edit(
-    reader: &faidx::Reader,
-    chrom: &str,
-    seq_len: u64,
-    key: &VariantKey,
-) -> Option<(u64, u64, Vec<u8>)> {
+/// out-of-bounds keys, or when an indel's REF does not match the reference sequence.
+pub(crate) fn canonical_edit(seq: &[u8], key: &VariantKey) -> Option<(u64, u64, Vec<u8>)> {
     if is_symbolic(&key.alt_allele) || key.ref_allele.is_empty() || key.alt_allele.is_empty() {
         return None;
     }
-    let (e_start, e_end, repl) = key.minimal_edit();
-    let is_del = repl.is_empty() && e_end > e_start;
-    let is_ins = e_start == e_end && !repl.is_empty();
-    if !is_del && !is_ins {
-        return (e_start != e_end || !repl.is_empty()).then(|| (e_start, e_end, repl.to_vec()));
-    }
-    let (lo, _, ref_ok) = slide_indel(reader, chrom, seq_len, key, e_start, e_end, repl)?;
+    let Some((e_start, e_end, repl)) = pure_indel_edit(key) else {
+        let (s, e, repl) = key.minimal_edit();
+        return (s != e || !repl.is_empty()).then(|| (s, e, repl.to_vec()));
+    };
+    let (lo, _, ref_ok) = slide_indel(seq, key, e_start, e_end, repl)?;
     if !ref_ok {
         return None;
     }
-    if is_del {
+    if repl.is_empty() {
         Some((lo, lo + (e_end - e_start), Vec::new()))
     } else {
         let mut ins = repl.to_vec();
@@ -987,8 +922,17 @@ fn build_clusters(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reference::Reference;
     use std::fs;
     use tempfile::tempdir;
+
+    /// Write `seq` as `chr1` of a FASTA and load it back through faidx.
+    fn load_chr1(seq: &str) -> Vec<u8> {
+        let dir = tempdir().unwrap();
+        let fa = dir.path().join("ref.fa");
+        fs::write(&fa, format!(">chr1\n{seq}\n")).unwrap();
+        Reference::open(&fa).unwrap().load("chr1").unwrap().unwrap()
+    }
 
     fn hv(id: usize, pos: u64, ref_a: &str, alt_a: &str, gt: GenotypeClass) -> HapVariant {
         HapVariant {
@@ -1050,6 +994,29 @@ mod tests {
         let m = allele(&a, &b_hom, 100, ref_seq).expect("allele-level match");
         assert_eq!(m.a_ids, vec![0, 1]);
         assert_eq!(m.b_ids, vec![10]);
+    }
+
+    #[test]
+    fn test_haploid_does_not_genotype_match_het_representation() {
+        // A haploid MNV vs the same change as two het SNPs: like an exact-key `1` vs `0/1`, this
+        // is a genotype mismatch, not a genotype-level match; it still matches allele-level.
+        let ref_seq = b"ACGTACGT";
+        let a = vec![hv(0, 101, "CG", "TA", GenotypeClass::HaploidAlt)];
+        let b = vec![
+            hv(10, 101, "C", "T", GenotypeClass::Het),
+            hv(11, 102, "G", "A", GenotypeClass::Het),
+        ];
+        assert_eq!(reconcile_cluster_with_ref(&a, &b, 100, ref_seq), None);
+        let m = allele(&a, &b, 100, ref_seq).expect("allele-level match");
+        assert_eq!((m.a_ids, m.b_ids), (vec![0], vec![10, 11]));
+
+        // Haploid vs haploid representations still match at genotype level.
+        let b_hap = vec![
+            hv(10, 101, "C", "T", GenotypeClass::HaploidAlt),
+            hv(11, 102, "G", "A", GenotypeClass::HaploidAlt),
+        ];
+        let m = reconcile_cluster_with_ref(&a, &b_hap, 100, ref_seq).expect("haploid match");
+        assert_eq!((m.a_ids, m.b_ids), (vec![0], vec![10, 11]));
     }
 
     #[test]
@@ -1195,9 +1162,7 @@ mod tests {
 
     #[test]
     fn test_reconcile_contig_with_real_fasta_and_faidx() {
-        let dir = tempdir().unwrap();
-        let fa = dir.path().join("ref.fa");
-        fs::write(&fa, ">chr1\nCCCCCCCCCCAAAAAAAAAAACGTACGTAC\n").unwrap();
+        let seq = load_chr1("CCCCCCCCCCAAAAAAAAAAACGTACGTAC");
 
         let a = vec![
             hv(0, 9, "CA", "C", GenotypeClass::Het),
@@ -1210,9 +1175,7 @@ mod tests {
         ];
 
         let mut summary = HaplotypeSummary::default();
-        let matches =
-            reconcile_contig_with_fasta(&fa, "chr1", &a, &b, MatchMode::Genotype, &mut summary)
-                .unwrap();
+        let matches = reconcile_contig("chr1", Some(&seq), &a, &b, MatchMode::Genotype, &mut summary);
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].a_ids, vec![0, 1, 2]);
         assert_eq!(matches[0].b_ids, vec![10, 11]);
@@ -1224,46 +1187,29 @@ mod tests {
     fn test_shifted_indel_in_long_repeat_beyond_cluster_window() {
         // A 120 bp (AC)n repeat: A places a 2 bp deletion at the left end, B at the right end,
         // ~118 bp apart (> HAP_WINDOW_BP). Clustering on the slide range must still pair them.
-        let dir = tempdir().unwrap();
-        let fa = dir.path().join("ref.fa");
-        fs::write(&fa, format!(">chr1\nG{}TTTTTTTTTT\n", "AC".repeat(60))).unwrap();
+        let seq = load_chr1(&format!("G{}TTTTTTTTTT", "AC".repeat(60)));
         let a = vec![hv(0, 0, "GAC", "G", GenotypeClass::Het)];
         let b = vec![hv(10, 118, "CAC", "C", GenotypeClass::Het)];
         let a_ins = vec![hv(1, 0, "G", "GAC", GenotypeClass::HomAlt)];
         let b_ins = vec![hv(11, 120, "C", "CAC", GenotypeClass::HomAlt)];
 
         let mut summary = HaplotypeSummary::default();
-        let m = reconcile_contig_with_fasta(&fa, "chr1", &a, &b, MatchMode::Genotype, &mut summary)
-            .unwrap();
+        let m = reconcile_contig("chr1", Some(&seq), &a, &b, MatchMode::Genotype, &mut summary);
         assert_eq!(m.len(), 1);
         assert_eq!((m[0].a_ids.clone(), m[0].b_ids.clone()), (vec![0], vec![10]));
 
-        let m = reconcile_contig_with_fasta(
-            &fa,
-            "chr1",
-            &a_ins,
-            &b_ins,
-            MatchMode::Genotype,
-            &mut summary,
-        )
-        .unwrap();
+        let m = reconcile_contig("chr1", Some(&seq), &a_ins, &b_ins, MatchMode::Genotype, &mut summary);
         assert_eq!(m.len(), 1);
         assert_eq!((m[0].a_ids.clone(), m[0].b_ids.clone()), (vec![1], vec![11]));
     }
 
     #[test]
     fn test_missing_contig_in_fasta_skips_cleanly_without_crashing() {
-        let dir = tempdir().unwrap();
-        let fa = dir.path().join("only_chrX.fa");
-        fs::write(&fa, ">chrX\nACGTACGTACGT\n").unwrap();
-
         let a = vec![hv(0, 1, "C", "T", GenotypeClass::Het)];
         let b = vec![hv(10, 1, "CG", "TA", GenotypeClass::Het)];
 
         let mut summary = HaplotypeSummary::default();
-        let matches =
-            reconcile_contig_with_fasta(&fa, "chr1", &a, &b, MatchMode::Genotype, &mut summary)
-                .unwrap();
+        let matches = reconcile_contig("chr1", None, &a, &b, MatchMode::Genotype, &mut summary);
         assert!(matches.is_empty());
         assert_eq!(summary.contigs_missing_in_fasta, vec!["chr1".to_string()]);
         assert_eq!(summary.unevaluated_a_variants, 1);
@@ -1308,13 +1254,8 @@ mod tests {
 
     #[test]
     fn test_canonical_edit_left_shifts_indels_and_rotates_insertions() {
-        let dir = tempdir().unwrap();
-        let fa = dir.path().join("ref.fa");
         // 0: G, 1..13: ACACACACACAC (6x AC), 13..23: TTTTTTTTTT
-        let seq = format!("G{}{}", "AC".repeat(6), "T".repeat(10));
-        fs::write(&fa, format!(">chr1\n{seq}\n")).unwrap();
-        let reader = faidx::Reader::from_path(&fa).unwrap();
-        let seq_len = reader.fetch_seq_len("chr1");
+        let seq = load_chr1(&format!("G{}{}", "AC".repeat(6), "T".repeat(10)));
 
         // Shifted 2bp deletions in (AC)n repeat must share the same canonical edit.
         let del_left = VariantKey {
@@ -1332,9 +1273,9 @@ mod tests {
             ref_allele: "CAC".to_string(),
             alt_allele: "C".to_string(),
         };
-        let c1 = canonical_edit(&reader, "chr1", seq_len, &del_left).unwrap();
-        let c2 = canonical_edit(&reader, "chr1", seq_len, &del_mid).unwrap();
-        let c3 = canonical_edit(&reader, "chr1", seq_len, &del_right).unwrap();
+        let c1 = canonical_edit(&seq, &del_left).unwrap();
+        let c2 = canonical_edit(&seq, &del_mid).unwrap();
+        let c3 = canonical_edit(&seq, &del_right).unwrap();
         assert_eq!(c1, (1, 3, Vec::new()));
         assert_eq!(c1, c2);
         assert_eq!(c1, c3);
@@ -1355,9 +1296,9 @@ mod tests {
             ref_allele: "C".to_string(),
             alt_allele: "CAC".to_string(),
         };
-        let i1 = canonical_edit(&reader, "chr1", seq_len, &ins_left).unwrap();
-        let i2 = canonical_edit(&reader, "chr1", seq_len, &ins_odd).unwrap();
-        let i3 = canonical_edit(&reader, "chr1", seq_len, &ins_right).unwrap();
+        let i1 = canonical_edit(&seq, &ins_left).unwrap();
+        let i2 = canonical_edit(&seq, &ins_odd).unwrap();
+        let i3 = canonical_edit(&seq, &ins_right).unwrap();
         assert_eq!(i1, (1, 1, b"AC".to_vec()));
         assert_eq!(i1, i2);
         assert_eq!(i1, i3);
@@ -1379,12 +1320,12 @@ mod tests {
             alt_allele: "C".to_string(),
         };
         assert_eq!(
-            canonical_edit(&reader, "chr1", seq_len, &t_del1),
-            canonical_edit(&reader, "chr1", seq_len, &t_del1_right)
+            canonical_edit(&seq, &t_del1),
+            canonical_edit(&seq, &t_del1_right)
         );
         assert_ne!(
-            canonical_edit(&reader, "chr1", seq_len, &t_del1),
-            canonical_edit(&reader, "chr1", seq_len, &t_del2)
+            canonical_edit(&seq, &t_del1),
+            canonical_edit(&seq, &t_del2)
         );
 
         // REF mismatch returns None.
@@ -1393,6 +1334,6 @@ mod tests {
             ref_allele: "GT".to_string(),
             alt_allele: "G".to_string(),
         };
-        assert_eq!(canonical_edit(&reader, "chr1", seq_len, &bad_ref), None);
+        assert_eq!(canonical_edit(&seq, &bad_ref), None);
     }
 }

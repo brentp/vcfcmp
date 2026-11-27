@@ -3,28 +3,26 @@ mod compare;
 mod haplotype;
 mod homopolymer;
 mod reader;
+mod reference;
 mod region;
 mod report;
 mod vep;
 mod variant;
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use clap::Parser;
-use rust_htslib::faidx;
 
 use crate::cli::{Cli, Commands, SnpIndelArgs};
-use crate::compare::{ComparisonResult, compare_contig, finalize_haplotype_report};
-use crate::haplotype::fasta_seq_names;
-use crate::homopolymer::annotate_homopolymer_distance;
+use crate::compare::{CompareOptions, ComparisonResult, compare_contig, finalize_haplotype_report};
 use crate::reader::{
-    SampleMode, VcfSource, resolve_sample_mode, validate_contigs, validate_observed_contigs,
+    ObservedContigs, SampleMode, VcfSource, resolve_sample_mode, contig_length_mismatches,
+    validate_contigs,
 };
+use crate::reference::Reference;
 use crate::region::RegionSet;
 use crate::report::{ReportMetadata, format_summary_md, write_summary_md, write_variants_tsv};
-use crate::variant::{VariantKey, VariantRecord};
 use crate::vep::{VepConfig, annotate_discordant, run_embedded_vep_cli};
 
 fn main() -> Result<()> {
@@ -54,14 +52,9 @@ fn run_snpindel(args: SnpIndelArgs) -> Result<()> {
         None
     };
 
-    // Open and index reference FASTA up front (shared by haplotype reconciliation and homopolymer
-    // distance, and guarantees the .fai exists before optional parallel `bcftools norm` runs).
-    if !args.fasta.exists() {
-        bail!("Reference FASTA file does not exist: {:?}", args.fasta);
-    }
-    let fa_reader = faidx::Reader::from_path(&args.fasta)
-        .with_context(|| format!("Failed to open indexed FASTA {:?}", args.fasta))?;
-    let fasta_contigs = fasta_seq_names(&fa_reader);
+    // Open and index the reference FASTA up front (guarantees the .fai exists before the
+    // optional parallel `bcftools norm` runs).
+    let reference = Reference::open(&args.fasta)?;
 
     // Open both VCF/VCF.GZ/BCF sources (with optional bcftools norm pipe).
     let mut a_src = VcfSource::open(&args.a_vcf, args.normalize, &args.fasta)?;
@@ -85,93 +78,71 @@ fn run_snpindel(args: SnpIndelArgs) -> Result<()> {
         SampleMode::Samples { a_idx, b_idx, .. } => (Some(*a_idx), Some(*b_idx)),
     };
 
+    for (label, meta) in [("A", &a_src.meta), ("B", &b_src.meta)] {
+        let mismatches = contig_length_mismatches(meta, |c| reference.contig_len(c));
+        if let Some((c, vcf_len, fa_len)) = mismatches.first() {
+            eprintln!(
+                "Warning: {} contig(s) in VCF {label}'s header have a different length than the reference FASTA \
+                 (e.g. '{c}': {vcf_len} vs {fa_len}); check that both use the same genome build",
+                mismatches.len()
+            );
+        }
+    }
+
     let a_meta = a_src.meta.clone();
     let b_meta = b_src.meta.clone();
+    let opts = CompareOptions {
+        regions: regions.as_ref(),
+        overlap_slop: args.overlap_slop,
+        homopolymer_min_len: args.homopolymer_min_len,
+        include_filtered: args.include_filtered,
+    };
 
     // Stream and compare contig-by-contig so peak RAM is bounded to one contig at a time
-    // when inputs share the same contig order.
-    let mut b_stash: HashMap<String, HashMap<VariantKey, VariantRecord>> = HashMap::new();
-    let mut b_stash_order: Vec<String> = Vec::new();
+    // when inputs share the same contig order. B contigs read ahead while looking for A's
+    // current contig are stashed (in read order) until A reaches them.
+    let mut observed = ObservedContigs::default();
+    let mut b_stash: Vec<(String, compare::VariantMap)> = Vec::new();
     let mut b_done = false;
-    let empty_map: HashMap<VariantKey, VariantRecord> = HashMap::new();
     let mut result = ComparisonResult::default();
 
     while let Some((chrom, a_map)) = a_src.next_contig(a_sidx)? {
-        let b_map = if let Some(m) = b_stash.remove(&chrom) {
-            Some(m)
-        } else {
-            let mut found = None;
-            while !b_done {
-                match b_src.next_contig(b_sidx)? {
-                    Some((b_chrom, m)) => {
-                        if b_chrom == chrom {
-                            found = Some(m);
-                            break;
-                        } else {
-                            b_stash_order.push(b_chrom.clone());
-                            b_stash.insert(b_chrom, m);
-                        }
-                    }
-                    None => {
-                        b_done = true;
+        observed.observe(true, &chrom, &a_meta, &b_meta)?;
+        let mut b_map = b_stash
+            .iter()
+            .position(|(c, _)| *c == chrom)
+            .map(|i| b_stash.remove(i).1);
+        while b_map.is_none() && !b_done {
+            match b_src.next_contig(b_sidx)? {
+                Some((b_chrom, m)) => {
+                    observed.observe(false, &b_chrom, &a_meta, &b_meta)?;
+                    if b_chrom == chrom {
+                        b_map = Some(m);
+                    } else {
+                        b_stash.push((b_chrom, m));
                     }
                 }
+                None => b_done = true,
             }
-            found
-        };
-
-        compare_contig(
-            &chrom,
-            &a_map,
-            b_map.as_ref().unwrap_or(&empty_map),
-            regions.as_ref(),
-            args.overlap_slop,
-            &fa_reader,
-            &fasta_contigs,
-            &mut result,
-        );
+        }
+        compare_contig(&chrom, a_map, b_map.unwrap_or_default(), &reference, &opts, &mut result)?;
     }
 
-    // Drain any contigs present only in B.
-    for b_chrom in b_stash_order {
-        if let Some(b_map) = b_stash.remove(&b_chrom) {
-            compare_contig(
-                &b_chrom,
-                &empty_map,
-                &b_map,
-                regions.as_ref(),
-                args.overlap_slop,
-                &fa_reader,
-                &fasta_contigs,
-                &mut result,
-            );
-        }
+    // Contigs present only in B: the stash, then whatever B has not read yet.
+    for (b_chrom, b_map) in b_stash {
+        compare_contig(&b_chrom, Default::default(), b_map, &reference, &opts, &mut result)?;
     }
     while !b_done {
         match b_src.next_contig(b_sidx)? {
             Some((b_chrom, b_map)) => {
-                compare_contig(
-                    &b_chrom,
-                    &empty_map,
-                    &b_map,
-                    regions.as_ref(),
-                    args.overlap_slop,
-                    &fa_reader,
-                    &fasta_contigs,
-                    &mut result,
-                );
+                observed.observe(false, &b_chrom, &a_meta, &b_meta)?;
+                compare_contig(&b_chrom, Default::default(), b_map, &reference, &opts, &mut result)?;
             }
             None => b_done = true,
         }
     }
 
-    validate_observed_contigs(
-        &a_meta,
-        &b_meta,
-        &a_src.seen_contigs,
-        &b_src.seen_contigs,
-        region_contigs.as_deref(),
-    )?;
+    observed.validate_regions(region_contigs.as_deref())?;
 
     if a_src.stats.missing_gt > 0 || b_src.stats.missing_gt > 0 {
         eprintln!(
@@ -182,14 +153,6 @@ fn run_snpindel(args: SnpIndelArgs) -> Result<()> {
 
     finalize_haplotype_report(&mut result);
     result.finalize();
-
-    annotate_homopolymer_distance(
-        &mut result.discordant,
-        &fa_reader,
-        &fasta_contigs,
-        args.homopolymer_min_len,
-        args.include_filtered,
-    );
 
     if let Some(ref cfg) = vep_cfg {
         annotate_discordant(&mut result.discordant, cfg, args.include_filtered)?;

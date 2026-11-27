@@ -1,13 +1,16 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use rust_htslib::faidx;
+use anyhow::Result;
 use rust_lapper::{Interval, Lapper};
 
 use crate::haplotype::{
     HAP_WINDOW_BP, HapVariant, HaplotypeSummary, MatchMode, canonical_edit, flex_span,
-    reconcile_contig_with_reader,
+    is_pure_indel, reconcile_contig,
 };
+use crate::homopolymer::annotate_homopolymer_distance;
+use crate::reference::Reference;
 use crate::region::RegionSet;
 use crate::variant::{GenotypeClass, VarType, VariantKey, VariantRecord};
 
@@ -432,21 +435,60 @@ impl<'a> IntervalIndex<'a> {
     }
 }
 
+/// Settings shared by every [`compare_contig`] call.
+pub struct CompareOptions<'a> {
+    pub regions: Option<&'a RegionSet>,
+    pub overlap_slop: u64,
+    pub homopolymer_min_len: u64,
+    pub include_filtered: bool,
+}
+
+pub type VariantMap = HashMap<VariantKey, VariantRecord>;
+
 /// Compare all variants from A and B on a single contig, run local haplotype reconciliation,
-/// and deduplicate alternate/redundant representations of the same variant within either VCF,
-/// updating `result` in place.
+/// deduplicate alternate/redundant representations of the same variant within either VCF, and
+/// annotate homopolymer distance, updating `result` in place.
 /// Calling this contig-by-contig lets callers drop each contig's maps before reading the next.
-#[allow(clippy::too_many_arguments)]
+/// The contig's reference sequence is loaded once here and dropped on return.
 pub fn compare_contig(
     chrom: &str,
-    a_map: &HashMap<VariantKey, VariantRecord>,
-    b_map: &HashMap<VariantKey, VariantRecord>,
-    regions: Option<&RegionSet>,
-    overlap_slop: u64,
-    fa_reader: &faidx::Reader,
-    fasta_contigs: &HashSet<String>,
+    mut a_map: VariantMap,
+    mut b_map: VariantMap,
+    reference: &Reference,
+    opts: &CompareOptions<'_>,
     result: &mut ComparisonResult,
-) {
+) -> Result<()> {
+    let regions = opts.regions;
+    let overlap_slop = opts.overlap_slop;
+    let in_region = |key: &VariantKey| {
+        regions.is_none_or(|reg| {
+            let (s, e) = key.span();
+            reg.overlap_distance(chrom, s, e).is_some()
+        })
+    };
+    if !a_map.keys().chain(b_map.keys()).any(in_region) {
+        return Ok(());
+    }
+
+    let seq = reference.load(chrom)?;
+    let seq = seq.as_deref();
+
+    // Phase 0: within each VCF, collapse the same indel placed differently in a repeat. Only
+    // placements overlapping --region take part: a merge must never replace an in-region record
+    // with an out-of-region one (which would then be skipped), and out-of-region duplicates are
+    // not part of the comparison, so they are neither merged nor counted. Both sides are
+    // planned against the other's unmodified state before either map changes, so the result
+    // does not depend on which VCF is A.
+    if let Some(seq) = seq {
+        let a_groups = event_groups(seq, &a_map, in_region);
+        let b_groups = event_groups(seq, &b_map, in_region);
+        let a_plans = plan_merges(&a_map, &a_groups, &b_map, &b_groups);
+        let b_plans = plan_merges(&b_map, &b_groups, &a_map, &a_groups);
+        result.dedup_alt_reps.a += apply_merges(&mut a_map, a_plans);
+        result.dedup_alt_reps.b += apply_merges(&mut b_map, b_plans);
+    }
+    let (a_map, b_map) = (&a_map, &b_map);
+
     // Build overlap indices across ALL variants on the contig (including outside --region bounds)
     // so that an unshared variant inside --region still reports overlapping variants across the bound.
     let a_idx = IntervalIndex::build(a_map);
@@ -540,15 +582,10 @@ pub fn compare_contig(
     }
 
     if result.discordant.len() == contig_start {
-        return;
+        return Ok(());
     }
 
-    let ctx = fasta_contigs.contains(chrom).then(|| ContigFasta {
-        chrom,
-        reader: fa_reader,
-        fasta_contigs,
-        seq_len: fa_reader.fetch_seq_len(chrom),
-    });
+    let ctx = seq.map(|seq| ContigFasta { chrom, seq });
     let mut removed = vec![false; result.discordant.len() - contig_start];
 
     // Phase 2: Before haplotype reconciliation, remove unshared rows that duplicate exact-matched
@@ -585,17 +622,16 @@ pub fn compare_contig(
     let report = result.haplotype.get_or_insert_with(HaplotypeReport::default);
     for (pass, group) in &PASSES {
         let slice = &result.discordant[contig_start..];
-        let a_vars = candidates(slice, &removed, pass.a_cats, true, pass.mode);
-        let b_vars = candidates(slice, &removed, pass.b_cats, false, pass.mode);
+        let a_vars = candidates(slice, &removed, pass.a_cats, true);
+        let b_vars = candidates(slice, &removed, pass.b_cats, false);
         let summary = match group {
             PassGroup::Genotype => &mut report.genotype,
             PassGroup::Allele => &mut report.allele,
             PassGroup::Filtered => &mut report.filtered,
         };
-        let matches = reconcile_contig_with_reader(
-            fa_reader,
-            fasta_contigs,
+        let matches = reconcile_contig(
             chrom,
+            seq,
             &a_vars,
             &b_vars,
             pass.mode,
@@ -682,6 +718,130 @@ pub fn compare_contig(
             }
         }
     }
+
+    if let Some(seq) = seq {
+        annotate_homopolymer_distance(
+            &mut result.discordant[contig_start..],
+            seq,
+            opts.homopolymer_min_len,
+            opts.include_filtered,
+        );
+    }
+    Ok(())
+}
+
+type CanonEdit = (u64, u64, Vec<u8>);
+
+/// One VCF's in-region placements of the same indel event (identical canonical edit).
+struct EventGroup {
+    /// Placements with the best filter status (PASS over filtered); the merge keeps one.
+    pool: Vec<VariantKey>,
+    /// Placements with a worse filter status, which the merge drops.
+    dropped: Vec<VariantKey>,
+    /// Exactly two het placements in `pool`: merged into one hom-alt call. Unphased, that is the
+    /// only diploid reading in which both are this event (in cis they would be a longer indel).
+    upgrade: bool,
+}
+
+impl EventGroup {
+    /// The genotype(s) this side calls for the event once merged.
+    fn genotypes<'a>(&'a self, map: &'a VariantMap) -> Vec<&'a GenotypeClass> {
+        if self.upgrade {
+            vec![&GenotypeClass::HomAlt]
+        } else {
+            self.pool.iter().map(|k| &map[k].gt).collect()
+        }
+    }
+}
+
+/// Group a side's pure indels that pass `keep` (the `--region` filter) by canonical
+/// (left-shifted) edit, including single placements (needed for the other side's lookups).
+fn event_groups(
+    seq: &[u8],
+    map: &VariantMap,
+    keep: impl Fn(&VariantKey) -> bool,
+) -> HashMap<CanonEdit, EventGroup> {
+    let mut keys_by_edit: HashMap<CanonEdit, Vec<VariantKey>> = HashMap::new();
+    for key in map.keys().filter(|k| is_pure_indel(k) && keep(k)) {
+        if let Some(ce) = canonical_edit(seq, key) {
+            keys_by_edit.entry(ce).or_default().push(key.clone());
+        }
+    }
+    keys_by_edit
+        .into_iter()
+        .map(|(ce, keys)| {
+            let any_pass = keys.iter().any(|k| map[k].is_pass);
+            let (pool, dropped): (Vec<_>, Vec<_>) =
+                keys.into_iter().partition(|k| map[k].is_pass == any_pass);
+            let upgrade = pool.len() == 2 && pool.iter().all(|k| map[k].gt == GenotypeClass::Het);
+            (ce, EventGroup { pool, dropped, upgrade })
+        })
+        .collect()
+}
+
+/// How one multi-placement event group collapses to a single record.
+struct MergePlan {
+    keep: VariantKey,
+    remove: Vec<VariantKey>,
+    upgrade: bool,
+}
+
+/// Plan the collapse of each multi-placement event group in `map` (see [`EventGroup`]). Any
+/// combination other than the het+het upgrade (hom + het, 3+ hets, ...) has no consistent
+/// diploid reading and is treated as a redundant duplicate. The kept placement prefers agreeing
+/// with the other VCF's merged genotype for the same event, then a placement the other VCF also
+/// keeps a candidate at, then higher GQ, then the leftmost key.
+fn plan_merges(
+    map: &VariantMap,
+    groups: &HashMap<CanonEdit, EventGroup>,
+    other: &VariantMap,
+    other_groups: &HashMap<CanonEdit, EventGroup>,
+) -> Vec<MergePlan> {
+    let mut plans = Vec::new();
+    for (ce, group) in groups {
+        if group.pool.len() + group.dropped.len() < 2 {
+            continue;
+        }
+        let other_group = other_groups.get(ce);
+        let other_gts = other_group.map(|g| g.genotypes(other)).unwrap_or_default();
+        let other_pool: &[VariantKey] = other_group.map_or(&[], |g| &g.pool);
+        let keep = group
+            .pool
+            .iter()
+            .max_by_key(|k| {
+                let r = &map[*k];
+                let gt = if group.upgrade { &GenotypeClass::HomAlt } else { &r.gt };
+                (other_gts.contains(&gt), other_pool.contains(k), r.gq, Reverse(*k))
+            })
+            .expect("pool holds the best filter status, so it is non-empty")
+            .clone();
+        let remove = group
+            .pool
+            .iter()
+            .chain(&group.dropped)
+            .filter(|k| **k != keep)
+            .cloned()
+            .collect();
+        plans.push(MergePlan { keep, remove, upgrade: group.upgrade });
+    }
+    plans
+}
+
+/// Apply [`plan_merges`] output to `map`, returning the number of records removed.
+fn apply_merges(map: &mut VariantMap, plans: Vec<MergePlan>) -> u64 {
+    let mut removed = 0u64;
+    for plan in plans {
+        for key in &plan.remove {
+            map.remove(key);
+            removed += 1;
+        }
+        if plan.upgrade
+            && let Some(rec) = map.get_mut(&plan.keep)
+        {
+            rec.gt = GenotypeClass::HomAlt;
+        }
+    }
+    removed
 }
 
 /// Detach the unmatched side (`!keep_a`) from a two-sided row into its own unshared row.
@@ -824,24 +984,11 @@ fn candidates(
     removed: &[bool],
     cats: &[Category],
     side_a: bool,
-    mode: MatchMode,
 ) -> Vec<HapVariant> {
     rows.iter()
         .enumerate()
         .filter_map(|(idx, v)| {
             if removed[idx] || !cats.contains(&v.category) {
-                return None;
-            }
-            // Prevent a haploid-vs-het `gt_mismatch` at the same site from trivially matching
-            // itself in genotype mode where HaploidAlt occupies one diploid haplotype slot.
-            if mode == MatchMode::Genotype
-                && v.category == Category::GtMismatch
-                && matches!(
-                    (v.a_gt.as_ref(), v.b_gt.as_ref()),
-                    (Some(GenotypeClass::HaploidAlt), Some(GenotypeClass::Het))
-                        | (Some(GenotypeClass::Het), Some(GenotypeClass::HaploidAlt))
-                )
-            {
                 return None;
             }
             let gt = if side_a { v.a_gt.as_ref() } else { v.b_gt.as_ref() }?;
@@ -855,38 +1002,22 @@ fn candidates(
         .collect()
 }
 
-/// Shared FASTA context for deduplication on a single contig present in the FASTA.
+/// Reference context for deduplication on a single contig present in the FASTA.
 struct ContigFasta<'a> {
     chrom: &'a str,
-    reader: &'a faidx::Reader,
-    fasta_contigs: &'a HashSet<String>,
-    seq_len: u64,
+    seq: &'a [u8],
 }
 
 impl ContigFasta<'_> {
     fn flex(&self, key: &VariantKey) -> (u64, u64) {
-        flex_span(self.reader, self.chrom, self.seq_len, key)
-    }
-
-    fn canon(&self, key: &VariantKey) -> Option<CanonEdit> {
-        canonical_edit(self.reader, self.chrom, self.seq_len, key)
+        flex_span(self.seq, key)
     }
 
     fn allele_matches(&self, a: &[HapVariant], b: &[HapVariant]) -> Vec<crate::haplotype::HaplotypeMatch> {
         let mut scratch = HaplotypeSummary::default();
-        reconcile_contig_with_reader(
-            self.reader,
-            self.fasta_contigs,
-            self.chrom,
-            a,
-            b,
-            MatchMode::Allele,
-            &mut scratch,
-        )
+        reconcile_contig(self.chrom, Some(self.seq), a, b, MatchMode::Allele, &mut scratch)
     }
 }
-
-type CanonEdit = (u64, u64, Vec<u8>);
 
 fn allele_hv(id: usize, key: &VariantKey) -> HapVariant {
     HapVariant {
@@ -931,48 +1062,22 @@ fn dedup_against_set(
         return 0;
     }
 
-    // Deduplicate canonical edits on the reference side so trans-het copies cannot double up.
-    let mut ref_canon: HashSet<CanonEdit> = HashSet::new();
-    let mut ref_vars: Vec<HapVariant> = Vec::new();
     let mut sorted_nearby: Vec<&VariantKey> = nearby.into_iter().collect();
     sorted_nearby.sort_unstable();
-    for (id, key) in sorted_nearby.into_iter().enumerate() {
-        if let Some(ce) = ctx.canon(key)
-            && !ref_canon.insert(ce)
-        {
-            continue;
-        }
-        ref_vars.push(allele_hv(id, key));
-    }
+    let ref_vars: Vec<HapVariant> = sorted_nearby
+        .into_iter()
+        .enumerate()
+        .map(|(id, key)| allele_hv(id, key))
+        .collect();
 
-    // Fast path for single-variant equivalents; group remaining candidates by canonical edit
-    // so two identical unmatched indels cannot combine into a 2x indel.
+    // Haplotype check (e.g. shifted indel, MNV vs SNPs, complex indel vs SNP+indel). Same-event
+    // indels within one VCF were already merged, so identical unmatched rows cannot combine.
     let mut count = 0u64;
-    let mut by_canon: HashMap<CanonEdit, Vec<usize>> = HashMap::new();
-    let mut groups: Vec<Vec<usize>> = Vec::new();
-    for &i in unmatched {
-        if removed[i] {
-            continue;
-        }
-        match ctx.canon(&rows[i].key) {
-            Some(ce) if ref_canon.contains(&ce) => {
-                removed[i] = true;
-                count += 1;
-            }
-            Some(ce) => by_canon.entry(ce).or_default().push(i),
-            None => groups.push(vec![i]),
-        }
-    }
-    groups.extend(by_canon.into_values());
-    groups.sort_unstable_by_key(|g| g[0]);
-
-    // Multi-variant haplotype check (e.g. MNV vs SNPs, complex indel vs SNP+indel).
     loop {
-        let u_vars: Vec<HapVariant> = groups
+        let u_vars: Vec<HapVariant> = unmatched
             .iter()
-            .enumerate()
-            .filter(|(_, g)| !removed[g[0]])
-            .map(|(g_idx, g)| allele_hv(g_idx, &rows[g[0]].key))
+            .filter(|&&i| !removed[i])
+            .map(|&i| allele_hv(i, &rows[i].key))
             .collect();
         if u_vars.is_empty() {
             break;
@@ -982,12 +1087,10 @@ fn dedup_against_set(
             break;
         }
         for m in matches {
-            for g_idx in m.b_ids {
-                for &i in &groups[g_idx] {
-                    if !removed[i] {
-                        removed[i] = true;
-                        count += 1;
-                    }
+            for i in m.b_ids {
+                if !removed[i] {
+                    removed[i] = true;
+                    count += 1;
                 }
             }
         }
@@ -995,47 +1098,8 @@ fn dedup_against_set(
     count
 }
 
-/// Collapse single-variant canonical edit duplicates among `indices`, keeping highest GQ.
-fn dedup_single_variant_unmatched(
-    ctx: &ContigFasta<'_>,
-    rows: &[DiscordantVariant],
-    removed: &mut [bool],
-    indices: &[usize],
-    side_a: bool,
-) -> u64 {
-    let mut by_canon: HashMap<CanonEdit, Vec<usize>> = HashMap::new();
-    for &i in indices {
-        if !removed[i]
-            && let Some(ce) = ctx.canon(&rows[i].key)
-        {
-            by_canon.entry(ce).or_default().push(i);
-        }
-    }
-    let mut count = 0u64;
-    for group in by_canon.into_values().filter(|g| g.len() >= 2) {
-        let best = *group
-            .iter()
-            .min_by(|&&i, &&j| {
-                let (gq_i, gq_j) = if side_a {
-                    (rows[i].a_gq, rows[j].a_gq)
-                } else {
-                    (rows[i].b_gq, rows[j].b_gq)
-                };
-                gq_j.cmp(&gq_i).then_with(|| rows[i].key.cmp(&rows[j].key))
-            })
-            .unwrap();
-        for i in group {
-            if i != best && !removed[i] {
-                removed[i] = true;
-                count += 1;
-            }
-        }
-    }
-    count
-}
-
 /// Collapse multi-variant self-duplicates among remaining unmatched rows (e.g. an unmatched MNV
-/// alongside its constituent SNPs). Expects single-variant duplicates to be collapsed already.
+/// alongside its constituent SNPs). Same-event indels were already merged in phase 0.
 fn dedup_multi_variant_self(
     ctx: &ContigFasta<'_>,
     rows: &[DiscordantVariant],
@@ -1101,8 +1165,6 @@ fn dedup_side_post_reconcile(
     let mut count = 0u64;
     let only_pass = collect_cat(only_pass_cat, removed);
     if !only_pass.is_empty() {
-        count += dedup_single_variant_unmatched(ctx, rows, removed, &only_pass, side_a);
-
         let mut matched_pass = shared_pass.clone();
         for (i, row) in rows.iter().enumerate() {
             if removed[i] {
@@ -1139,8 +1201,6 @@ fn dedup_side_post_reconcile(
 
     let only_filt = collect_cat(only_filt_cat, removed);
     if !only_filt.is_empty() {
-        count += dedup_single_variant_unmatched(ctx, rows, removed, &only_filt, side_a);
-
         let mut kept = shared_pass.clone();
         for (i, row) in rows.iter().enumerate() {
             let present = if side_a { row.a_filter.is_some() } else { row.b_filter.is_some() };
