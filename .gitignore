@@ -1,3 +1,5 @@
 /target
 *.summary.md
 *.variants.tsv
+chr20.fa.gz
+
