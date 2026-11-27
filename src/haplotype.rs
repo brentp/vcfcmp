@@ -1,0 +1,1419 @@
+//! Local haplotype reconciliation between two call sets (A = baseline/truth, B = query).
+//!
+//! Nearby discordant variants from A and B are grouped into clusters. Within each cluster a joint
+//! left-to-right search (in the spirit of RTG `vcfeval`) finds the largest subsets of A and B
+//! variants whose applied haplotypes are identical. Partial paths whose emitted haplotype
+//! sequences already disagree are pruned, and paths that reach an equivalent state (same
+//! reference cursors and same pending unmatched sequence on every haplotype pairing) are merged,
+//! keeping the one with the most matched variants. This keeps the search roughly linear in
+//! cluster size outside of genuinely ambiguous repeat regions.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::rc::Rc;
+
+use anyhow::{Context, Result};
+use rust_htslib::faidx;
+
+use crate::variant::{GenotypeClass, VariantKey, is_symbolic};
+
+/// Maximum genomic distance (bp) between adjacent discordant variants in a haplotype cluster.
+pub(crate) const HAP_WINDOW_BP: u64 = 50;
+
+/// Maximum number of candidate variants per side (A or B) in a single cluster. The joint search
+/// is bounded by `MAX_STATES_PER_STEP`; this only guards against pathological inputs.
+const MAX_SIDE_VARIANTS: usize = 2_000;
+
+/// Maximum number of distinct search states kept after any single step of the joint search.
+pub const MAX_STATES_PER_STEP: usize = 50_000;
+
+/// How genotypes are used when matching haplotypes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchMode {
+    /// Diploid, genotype-aware matching: both haplotypes of A must equal both haplotypes of B
+    /// (comparable to `vcfeval` default mode).
+    Genotype,
+    /// Genotype-agnostic matching on a single squashed haplotype: every included variant is
+    /// placed on one haplotype (comparable to `vcfeval --squash-ploidy`).
+    Allele,
+}
+
+/// Input variant on one side (A or B) for local haplotype reconciliation.
+#[derive(Debug, Clone)]
+pub struct HapVariant {
+    /// Caller-provided identifier (e.g. index into discordant list or unique ID).
+    pub id: usize,
+    /// Shared locus ID when a `gt_mismatch` variant is present on BOTH A and B;
+    /// if `Some(s)`, either both sides must include it in a match or neither may.
+    pub shared_id: Option<usize>,
+    pub key: VariantKey,
+    pub gt: GenotypeClass,
+}
+
+/// Minimal edit representation after stripping matching anchor prefix/suffix bases.
+/// Allows non-conflicting same-anchor edits such as `100:A>G` (`[100,101)->G`) + `100:A>AT` (`[101,101)->T`)
+/// to compose cleanly into `100:A>GT` (`[100,101)->GT`).
+#[derive(Debug, Clone)]
+struct Edit {
+    start: u64,
+    end: u64,
+    repl: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+struct PreparedVar {
+    var: HapVariant,
+    edit: Edit,
+    /// `false` for variants that may never be part of a match (symbolic alleles; half-calls and
+    /// polyploid genotypes in genotype mode). They are simply treated as excluded.
+    includable: bool,
+}
+
+/// A reconciled haplotype equivalence between a non-empty subset of A variants and B variants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HaplotypeMatch {
+    /// Caller `id`s of matched variants on side A (ascending).
+    pub a_ids: Vec<usize>,
+    /// Caller `id`s of matched variants on side B (ascending).
+    pub b_ids: Vec<usize>,
+}
+
+/// Explicit outcome of evaluating a single haplotype cluster.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClusterOutcome {
+    Matched(HaplotypeMatch),
+    NoMatch,
+    /// Exceeded `MAX_SIDE_VARIANTS` or the per-step state budget.
+    TooLarge,
+    /// One or more variants had a `REF` allele that did not match the FASTA sequence.
+    RefMismatch,
+}
+
+/// Summary stats for one haplotype reconciliation pass across all contigs.
+#[derive(Debug, Clone, Default)]
+pub struct HaplotypeSummary {
+    pub clusters_evaluated: usize,
+    pub clusters_skipped_too_large: usize,
+    pub clusters_skipped_ref_mismatch: usize,
+    pub clusters_skipped_out_of_bounds: usize,
+    pub contigs_missing_in_fasta: Vec<String>,
+    pub matched_clusters: usize,
+    pub matched_a_variants: usize,
+    pub matched_b_variants: usize,
+    /// Candidate variants offered to this pass (A / B).
+    pub candidate_a_variants: usize,
+    pub candidate_b_variants: usize,
+    /// Candidate variants that sat in clusters that could not be evaluated
+    /// (too large, REF/FASTA mismatch, or past the FASTA contig end).
+    pub unevaluated_a_variants: usize,
+    pub unevaluated_b_variants: usize,
+}
+
+/// Build the set of sequence names present in an indexed FASTA once up front.
+/// Required because `rust-htslib::faidx::Reader::fetch_seq` does not check for a NULL pointer
+/// when a contig is missing from the `.fai` index.
+pub fn fasta_seq_names(reader: &faidx::Reader) -> HashSet<String> {
+    let n = reader.n_seqs();
+    let mut names = HashSet::with_capacity(n as usize);
+    for i in 0..n {
+        if let Ok(name) = reader.seq_name(i as i32) {
+            names.insert(name);
+        }
+    }
+    names
+}
+
+/// Reconcile discordant variants on a single contig using an already-opened indexed FASTA
+/// reader and its precomputed sequence-name set.
+pub fn reconcile_contig_with_reader(
+    reader: &faidx::Reader,
+    fasta_contigs: &HashSet<String>,
+    chrom: &str,
+    a_vars: &[HapVariant],
+    b_vars: &[HapVariant],
+    mode: MatchMode,
+    summary: &mut HaplotypeSummary,
+) -> Vec<HaplotypeMatch> {
+    summary.candidate_a_variants += a_vars.len();
+    summary.candidate_b_variants += b_vars.len();
+    if a_vars.is_empty() || b_vars.is_empty() {
+        return Vec::new();
+    }
+
+    if !fasta_contigs.contains(chrom) {
+        if !summary.contigs_missing_in_fasta.iter().any(|c| c == chrom) {
+            summary.contigs_missing_in_fasta.push(chrom.to_string());
+        }
+        summary.unevaluated_a_variants += a_vars.len();
+        summary.unevaluated_b_variants += b_vars.len();
+        return Vec::new();
+    }
+
+    let seq_len = reader.fetch_seq_len(chrom);
+    let flex = |vars: &[HapVariant]| -> Vec<(u64, u64)> {
+        vars.iter()
+            .map(|v| flex_span(reader, chrom, seq_len, &v.key))
+            .collect()
+    };
+    let (a_spans, b_spans) = (flex(a_vars), flex(b_vars));
+    let mut matches = Vec::new();
+    for (cluster_a, cluster_b, (ref_start, ref_end)) in
+        build_clusters(a_vars, &a_spans, b_vars, &b_spans)
+    {
+        summary.clusters_evaluated += 1;
+        let skip = |summary: &mut HaplotypeSummary| {
+            summary.unevaluated_a_variants += cluster_a.len();
+            summary.unevaluated_b_variants += cluster_b.len();
+        };
+        if cluster_a.len() > MAX_SIDE_VARIANTS || cluster_b.len() > MAX_SIDE_VARIANTS {
+            summary.clusters_skipped_too_large += 1;
+            skip(summary);
+            continue;
+        }
+        // Fast skip: a single shared gt_mismatch with no other variants cannot reconcile.
+        if cluster_a.len() == 1
+            && cluster_b.len() == 1
+            && cluster_a[0].shared_id.is_some()
+            && cluster_a[0].shared_id == cluster_b[0].shared_id
+        {
+            continue;
+        }
+
+        if ref_start >= ref_end || ref_end > seq_len {
+            summary.clusters_skipped_out_of_bounds += 1;
+            skip(summary);
+            continue;
+        }
+
+        // rust-htslib faidx::Reader::fetch_seq uses 0-based inclusive start..=end.
+        // Safe because we verified `chrom` is in `fasta_contigs` and `ref_start < ref_end <= seq_len`.
+        let Ok(raw_seq) = reader.fetch_seq(chrom, ref_start as usize, (ref_end - 1) as usize) else {
+            summary.clusters_skipped_out_of_bounds += 1;
+            skip(summary);
+            continue;
+        };
+        let ref_seq: Vec<u8> = raw_seq.iter().map(|b| b.to_ascii_uppercase()).collect();
+        if ref_seq.len() != (ref_end - ref_start) as usize {
+            summary.clusters_skipped_out_of_bounds += 1;
+            skip(summary);
+            continue;
+        }
+
+        match reconcile_cluster_with_ref_outcome(
+            &cluster_a,
+            &cluster_b,
+            ref_start,
+            &ref_seq,
+            mode,
+            MAX_STATES_PER_STEP,
+        ) {
+            ClusterOutcome::Matched(m) => {
+                summary.matched_clusters += 1;
+                summary.matched_a_variants += m.a_ids.len();
+                summary.matched_b_variants += m.b_ids.len();
+                matches.push(m);
+            }
+            ClusterOutcome::TooLarge => {
+                summary.clusters_skipped_too_large += 1;
+                skip(summary);
+            }
+            ClusterOutcome::RefMismatch => {
+                summary.clusters_skipped_ref_mismatch += 1;
+                skip(summary);
+            }
+            ClusterOutcome::NoMatch => {}
+        }
+    }
+
+    matches
+}
+
+/// Reconcile discordant variants on a single contig using an indexed reference FASTA path.
+#[allow(dead_code)]
+pub fn reconcile_contig_with_fasta(
+    fasta_path: &Path,
+    chrom: &str,
+    a_vars: &[HapVariant],
+    b_vars: &[HapVariant],
+    mode: MatchMode,
+    summary: &mut HaplotypeSummary,
+) -> Result<Vec<HaplotypeMatch>> {
+    let reader = faidx::Reader::from_path(fasta_path).with_context(|| {
+        format!("Failed to open indexed FASTA {:?} for haplotype matching", fasta_path)
+    })?;
+    let seq_names = fasta_seq_names(&reader);
+    Ok(reconcile_contig_with_reader(
+        &reader, &seq_names, chrom, a_vars, b_vars, mode, summary,
+    ))
+}
+
+/// Genotype-mode matching on a single cluster given its reference sequence slice
+/// `[ref_start, ref_start + ref_seq.len())` (0-based half-open, uppercase ASCII).
+#[allow(dead_code)]
+pub fn reconcile_cluster_with_ref(
+    a_vars: &[HapVariant],
+    b_vars: &[HapVariant],
+    ref_start: u64,
+    ref_seq: &[u8],
+) -> Option<HaplotypeMatch> {
+    match reconcile_cluster_with_ref_outcome(
+        a_vars,
+        b_vars,
+        ref_start,
+        ref_seq,
+        MatchMode::Genotype,
+        MAX_STATES_PER_STEP,
+    ) {
+        ClusterOutcome::Matched(m) => Some(m),
+        _ => None,
+    }
+}
+
+/// Like [`reconcile_cluster_with_ref`], returning an explicit [`ClusterOutcome`] so callers can
+/// distinguish state-budget aborts and REF/FASTA mismatches from genuine non-matches.
+pub fn reconcile_cluster_with_ref_outcome(
+    a_vars: &[HapVariant],
+    b_vars: &[HapVariant],
+    ref_start: u64,
+    ref_seq: &[u8],
+    mode: MatchMode,
+    max_states_per_step: usize,
+) -> ClusterOutcome {
+    if a_vars.is_empty() || b_vars.is_empty() {
+        return ClusterOutcome::NoMatch;
+    }
+    if a_vars.len() > MAX_SIDE_VARIANTS || b_vars.len() > MAX_SIDE_VARIANTS {
+        return ClusterOutcome::TooLarge;
+    }
+
+    let Some(prep_a) = prepare_side(a_vars, ref_start, ref_seq, mode) else {
+        return ClusterOutcome::RefMismatch;
+    };
+    let Some(prep_b) = prepare_side(b_vars, ref_start, ref_seq, mode) else {
+        return ClusterOutcome::RefMismatch;
+    };
+    if !prep_a.iter().any(|p| p.includable) || !prep_b.iter().any(|p| p.includable) {
+        return ClusterOutcome::NoMatch;
+    }
+
+    let ploidy = match mode {
+        MatchMode::Allele => 1,
+        MatchMode::Genotype => {
+            let diploid = prep_a.iter().chain(prep_b.iter()).any(|pv| {
+                pv.includable && matches!(pv.var.gt, GenotypeClass::Het | GenotypeClass::HomAlt)
+            });
+            if diploid { 2 } else { 1 }
+        }
+    };
+
+    let items = build_items(&prep_a, &prep_b);
+    let search = JointSearch {
+        prep_a: &prep_a,
+        prep_b: &prep_b,
+        ploidy,
+        ref_start,
+        ref_seq,
+    };
+    match search.run(&items, max_states_per_step) {
+        Err(TooManyStates) => ClusterOutcome::TooLarge,
+        Ok(None) => ClusterOutcome::NoMatch,
+        Ok(Some((a_ids, b_ids))) => ClusterOutcome::Matched(HaplotypeMatch { a_ids, b_ids }),
+    }
+}
+
+/// Returns `None` if any variant's REF does not match the FASTA sequence.
+fn prepare_side(
+    vars: &[HapVariant],
+    ref_start: u64,
+    ref_seq: &[u8],
+    mode: MatchMode,
+) -> Option<Vec<PreparedVar>> {
+    let ref_end = ref_start + ref_seq.len() as u64;
+    let mut out = Vec::with_capacity(vars.len());
+    for v in vars {
+        let symbolic = is_symbolic(&v.key.alt_allele);
+        let gt_ok = match mode {
+            MatchMode::Allele => true,
+            MatchMode::Genotype => !matches!(
+                v.gt,
+                GenotypeClass::HalfCall | GenotypeClass::Polyploid { .. }
+            ),
+        };
+        let (s, e) = v.key.span();
+        if !symbolic {
+            if s < ref_start || e > ref_end {
+                return None;
+            }
+            let expected_ref = &ref_seq[(s - ref_start) as usize..(e - ref_start) as usize];
+            if expected_ref != v.key.ref_allele.as_bytes() {
+                return None;
+            }
+        }
+        let (start, end, repl) = v.key.minimal_edit();
+        let edit = Edit {
+            start,
+            end,
+            repl: repl.to_vec(),
+        };
+        out.push(PreparedVar {
+            var: v.clone(),
+            edit,
+            includable: !symbolic && gt_ok,
+        });
+    }
+    Some(out)
+}
+
+/// One step of the joint search: a variant from A, from B, or a `gt_mismatch` locus present on
+/// both (which must be included on both sides or on neither).
+#[derive(Debug, Clone)]
+struct Item {
+    a: Option<usize>,
+    b: Option<usize>,
+    start: u64,
+    end: u64,
+}
+
+fn build_items(prep_a: &[PreparedVar], prep_b: &[PreparedVar]) -> Vec<Item> {
+    let mut b_shared: HashMap<usize, usize> = HashMap::new();
+    for (j, pv) in prep_b.iter().enumerate() {
+        if let Some(sid) = pv.var.shared_id {
+            b_shared.insert(sid, j);
+        }
+    }
+    let mut paired_b: HashSet<usize> = HashSet::new();
+    let mut items = Vec::with_capacity(prep_a.len() + prep_b.len());
+    for (i, pv) in prep_a.iter().enumerate() {
+        let b = pv.var.shared_id.and_then(|sid| b_shared.get(&sid).copied());
+        if let Some(j) = b {
+            paired_b.insert(j);
+        }
+        items.push(Item {
+            a: Some(i),
+            b,
+            start: pv.edit.start,
+            end: pv.edit.end,
+        });
+    }
+    for (j, pv) in prep_b.iter().enumerate() {
+        if !paired_b.contains(&j) {
+            items.push(Item {
+                a: None,
+                b: Some(j),
+                start: pv.edit.start,
+                end: pv.edit.end,
+            });
+        }
+    }
+    let key_of = |it: &Item| -> (u64, u64, u8, VariantKey) {
+        let (side, key) = match (it.a, it.b) {
+            (Some(i), _) => (0u8, prep_a[i].var.key.clone()),
+            (None, Some(j)) => (1u8, prep_b[j].var.key.clone()),
+            (None, None) => unreachable!(),
+        };
+        (it.start, it.end, side, key)
+    };
+    items.sort_by_cached_key(key_of);
+    items
+}
+
+/// Per-haplotype reference cursor.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct HapCursor {
+    /// Reference position up to which this haplotype has been emitted.
+    pos: u64,
+    /// Set when the last applied edit was a pure insertion at this position (a second pure
+    /// insertion at the same point cannot be ordered unambiguously, so it conflicts).
+    last_ins: Option<u64>,
+}
+
+/// Emitted-but-unmatched sequence between one A haplotype and one B haplotype.
+/// Invariant: `bases` empty means the pair is in sync (`a_ahead` is then `false`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Residue {
+    a_ahead: bool,
+    bases: Vec<u8>,
+}
+
+impl Residue {
+    fn synced() -> Self {
+        Self {
+            a_ahead: false,
+            bases: Vec::new(),
+        }
+    }
+
+    fn is_synced(&self) -> bool {
+        self.bases.is_empty()
+    }
+
+    /// Append newly emitted bases to each side; `None` if the sequences diverge.
+    fn advance(&self, da: &[u8], db: &[u8]) -> Option<Self> {
+        if da.is_empty() && db.is_empty() {
+            return Some(self.clone());
+        }
+        let (pa, pb): (&[u8], &[u8]) = if self.a_ahead {
+            (&self.bases, &[])
+        } else {
+            (&[], &self.bases)
+        };
+        let a_len = pa.len() + da.len();
+        let b_len = pb.len() + db.len();
+        let a_at = |k: usize| if k < pa.len() { pa[k] } else { da[k - pa.len()] };
+        let b_at = |k: usize| if k < pb.len() { pb[k] } else { db[k - pb.len()] };
+        let common = a_len.min(b_len);
+        for k in 0..common {
+            if a_at(k) != b_at(k) {
+                return None;
+            }
+        }
+        if a_len > b_len {
+            Some(Self {
+                a_ahead: true,
+                bases: (common..a_len).map(a_at).collect(),
+            })
+        } else {
+            Some(Self {
+                a_ahead: false,
+                bases: (common..b_len).map(b_at).collect(),
+            })
+        }
+    }
+}
+
+/// Search state. For ploidy 1 only index 0 of each array is used.
+/// `res[i][j]` is the residue between A haplotype `i` and B haplotype `j`; `None` means that
+/// pairing of haplotypes has diverged. For ploidy 2, the state is alive while either
+/// `{(0,0),(1,1)}` or `{(0,1),(1,0)}` is fully alive.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct StateKey {
+    a: [HapCursor; 2],
+    b: [HapCursor; 2],
+    res: [[Option<Residue>; 2]; 2],
+}
+
+#[derive(Debug)]
+struct Choice {
+    side_a: bool,
+    idx: usize,
+    parent: Option<Rc<Choice>>,
+}
+
+#[derive(Debug, Clone)]
+struct StateVal {
+    na: u32,
+    nb: u32,
+    chain: Option<Rc<Choice>>,
+}
+
+impl StateVal {
+    fn better_than(&self, other: &StateVal) -> bool {
+        let s = self.na + self.nb;
+        let o = other.na + other.nb;
+        s > o || (s == o && self.na > other.na)
+    }
+}
+
+struct TooManyStates;
+
+/// Matched caller ids on side A and side B.
+type MatchedIds = (Vec<usize>, Vec<usize>);
+
+struct JointSearch<'a> {
+    prep_a: &'a [PreparedVar],
+    prep_b: &'a [PreparedVar],
+    ploidy: usize,
+    ref_start: u64,
+    ref_seq: &'a [u8],
+}
+
+impl JointSearch<'_> {
+    fn ref_slice(&self, from: u64, to: u64) -> &[u8] {
+        &self.ref_seq[(from - self.ref_start) as usize..(to - self.ref_start) as usize]
+    }
+
+    /// Possible haplotype placements (bitmask over haplotypes) when including a variant.
+    fn placements(&self, pv: &PreparedVar) -> &'static [u8] {
+        if !pv.includable {
+            return &[];
+        }
+        if self.ploidy == 1 {
+            return &[0b01];
+        }
+        match pv.var.gt {
+            GenotypeClass::HomAlt => &[0b11],
+            GenotypeClass::Het => &[0b01, 0b10],
+            // Haploid calls (e.g. male chrX) inside a diploid cluster occupy one haplotype.
+            GenotypeClass::HaploidAlt | GenotypeClass::SiteOnly => &[0b01],
+            GenotypeClass::HalfCall | GenotypeClass::Polyploid { .. } => &[],
+        }
+    }
+
+    fn initial(&self) -> StateKey {
+        let c = HapCursor {
+            pos: self.ref_start,
+            last_ins: None,
+        };
+        let res = if self.ploidy == 1 {
+            [[Some(Residue::synced()), None], [None, None]]
+        } else {
+            [
+                [Some(Residue::synced()), Some(Residue::synced())],
+                [Some(Residue::synced()), Some(Residue::synced())],
+            ]
+        };
+        StateKey {
+            a: [c.clone(), c.clone()],
+            b: [c.clone(), c],
+            res,
+        }
+    }
+
+    /// Advance all residues with per-haplotype emitted deltas; returns `false` if the state died.
+    fn advance(&self, k: &mut StateKey, da: &[Vec<u8>; 2], db: &[Vec<u8>; 2]) -> bool {
+        for (row, d_a) in k.res.iter_mut().zip(da).take(self.ploidy) {
+            for (cell, d_b) in row.iter_mut().zip(db).take(self.ploidy) {
+                if let Some(r) = cell.as_ref() {
+                    *cell = r.advance(d_a, d_b);
+                }
+            }
+        }
+        if self.ploidy == 1 {
+            return k.res[0][0].is_some();
+        }
+        let p0 = k.res[0][0].is_some() && k.res[1][1].is_some();
+        let p1 = k.res[0][1].is_some() && k.res[1][0].is_some();
+        if !p0 {
+            k.res[0][0] = None;
+            k.res[1][1] = None;
+        }
+        if !p1 {
+            k.res[0][1] = None;
+            k.res[1][0] = None;
+        }
+        p0 || p1
+    }
+
+    /// Emit reference bases on every haplotype up to `to`.
+    fn extend_to(&self, k: &mut StateKey, to: u64) -> bool {
+        let mut da: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+        let mut db: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+        for h in 0..self.ploidy {
+            for (cur, out) in [(&mut k.a[h], &mut da[h]), (&mut k.b[h], &mut db[h])] {
+                if cur.pos < to {
+                    out.extend_from_slice(self.ref_slice(cur.pos, to));
+                    cur.pos = to;
+                    cur.last_ins = None;
+                }
+            }
+        }
+        self.advance(k, &da, &db)
+    }
+
+    /// Apply `edit` to the haplotypes in `mask`; returns `false` on an overlap conflict.
+    fn apply(cursors: &mut [HapCursor; 2], out: &mut [Vec<u8>; 2], mask: u8, edit: &Edit) -> bool {
+        let is_ins = edit.start == edit.end;
+        for h in 0..2 {
+            if mask & (1 << h) == 0 {
+                continue;
+            }
+            let cur = &mut cursors[h];
+            if edit.start < cur.pos || (is_ins && cur.last_ins == Some(edit.start)) {
+                return false;
+            }
+            out[h].extend_from_slice(&edit.repl);
+            cur.pos = edit.end;
+            cur.last_ins = if is_ins { Some(edit.start) } else { None };
+        }
+        true
+    }
+
+    /// Canonical representative under swapping the two A haplotypes and/or the two B haplotypes
+    /// (unphased genotypes make these states equivalent).
+    fn canonical(&self, k: StateKey) -> StateKey {
+        if self.ploidy == 1 {
+            return k;
+        }
+        let swap_a = |s: &StateKey| StateKey {
+            a: [s.a[1].clone(), s.a[0].clone()],
+            b: s.b.clone(),
+            res: [s.res[1].clone(), s.res[0].clone()],
+        };
+        let swap_b = |s: &StateKey| StateKey {
+            a: s.a.clone(),
+            b: [s.b[1].clone(), s.b[0].clone()],
+            res: [
+                [s.res[0][1].clone(), s.res[0][0].clone()],
+                [s.res[1][1].clone(), s.res[1][0].clone()],
+            ],
+        };
+        let sa = swap_a(&k);
+        let sb = swap_b(&k);
+        let sab = swap_b(&sa);
+        [k, sa, sb, sab].into_iter().min().expect("non-empty")
+    }
+
+    fn is_final_synced(&self, k: &StateKey) -> bool {
+        let synced = |r: &Option<Residue>| r.as_ref().is_some_and(Residue::is_synced);
+        if self.ploidy == 1 {
+            return synced(&k.res[0][0]);
+        }
+        (synced(&k.res[0][0]) && synced(&k.res[1][1]))
+            || (synced(&k.res[0][1]) && synced(&k.res[1][0]))
+    }
+
+    fn run(
+        &self,
+        items: &[Item],
+        max_states: usize,
+    ) -> std::result::Result<Option<MatchedIds>, TooManyStates> {
+        let mut layer: Vec<(StateKey, StateVal)> = vec![(
+            self.initial(),
+            StateVal {
+                na: 0,
+                nb: 0,
+                chain: None,
+            },
+        )];
+
+        for item in items {
+            let mut next: Vec<(StateKey, StateVal)> = Vec::with_capacity(layer.len() * 2);
+            let mut index: HashMap<StateKey, usize> = HashMap::with_capacity(layer.len() * 2);
+
+            let a_pv = item.a.map(|i| &self.prep_a[i]);
+            let b_pv = item.b.map(|j| &self.prep_b[j]);
+            let shared = a_pv.is_some() && b_pv.is_some();
+            let mut a_opts: Vec<u8> = vec![0];
+            if let Some(pv) = a_pv {
+                a_opts.extend_from_slice(self.placements(pv));
+            }
+            let mut b_opts: Vec<u8> = vec![0];
+            if let Some(pv) = b_pv {
+                b_opts.extend_from_slice(self.placements(pv));
+            }
+
+            for (key, val) in &layer {
+                let mut base = key.clone();
+                if !self.extend_to(&mut base, item.start) {
+                    continue;
+                }
+                for &ma in &a_opts {
+                    for &mb in &b_opts {
+                        if shared && ((ma == 0) != (mb == 0)) {
+                            continue;
+                        }
+                        let mut k = base.clone();
+                        let mut da: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+                        let mut db: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+                        if ma != 0 {
+                            let edit = &a_pv.expect("a option").edit;
+                            if !Self::apply(&mut k.a, &mut da, ma, edit) {
+                                continue;
+                            }
+                        }
+                        if mb != 0 {
+                            let edit = &b_pv.expect("b option").edit;
+                            if !Self::apply(&mut k.b, &mut db, mb, edit) {
+                                continue;
+                            }
+                        }
+                        if (ma != 0 || mb != 0) && !self.advance(&mut k, &da, &db) {
+                            continue;
+                        }
+
+                        let mut v = val.clone();
+                        if ma != 0 {
+                            v.na += 1;
+                            v.chain = Some(Rc::new(Choice {
+                                side_a: true,
+                                idx: item.a.expect("a item"),
+                                parent: v.chain.take(),
+                            }));
+                        }
+                        if mb != 0 {
+                            v.nb += 1;
+                            v.chain = Some(Rc::new(Choice {
+                                side_a: false,
+                                idx: item.b.expect("b item"),
+                                parent: v.chain.take(),
+                            }));
+                        }
+
+                        let k = self.canonical(k);
+                        match index.get(&k) {
+                            Some(&pos) => {
+                                if v.better_than(&next[pos].1) {
+                                    next[pos].1 = v;
+                                }
+                            }
+                            None => {
+                                index.insert(k.clone(), next.len());
+                                next.push((k, v));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if next.len() > max_states {
+                return Err(TooManyStates);
+            }
+            layer = next;
+        }
+
+        let ref_end = self.ref_start + self.ref_seq.len() as u64;
+        let mut best: Option<StateVal> = None;
+        for (mut key, val) in layer {
+            if val.na == 0 || val.nb == 0 {
+                continue;
+            }
+            if !self.extend_to(&mut key, ref_end) || !self.is_final_synced(&key) {
+                continue;
+            }
+            if best.as_ref().is_none_or(|b| val.better_than(b)) {
+                best = Some(val);
+            }
+        }
+
+        let Some(best) = best else {
+            return Ok(None);
+        };
+        let mut a_ids = Vec::new();
+        let mut b_ids = Vec::new();
+        let mut node = best.chain;
+        while let Some(c) = node {
+            if c.side_a {
+                a_ids.push(self.prep_a[c.idx].var.id);
+            } else {
+                b_ids.push(self.prep_b[c.idx].var.id);
+            }
+            node = c.parent.clone();
+        }
+        a_ids.sort_unstable();
+        b_ids.sort_unstable();
+        Ok(Some((a_ids, b_ids)))
+    }
+}
+
+/// Largest reference padding used when measuring how far an indel can slide in a repeat.
+const MAX_FLEX_PAD: u64 = 16_384;
+
+/// Reference interval an indel can slide across without changing the haplotype it produces
+/// (e.g. the whole repeat for an indel inside an STR), padded by one anchor base on each side.
+/// Non-indels return their own span. Clustering on this interval keeps differently placed
+/// copies of the same indel in a long repeat in one cluster, however far apart they are.
+pub(crate) fn flex_span(
+    reader: &faidx::Reader,
+    chrom: &str,
+    seq_len: u64,
+    key: &VariantKey,
+) -> (u64, u64) {
+    let span = key.span();
+    if is_symbolic(&key.alt_allele) {
+        return span;
+    }
+    let (e_start, e_end, repl) = key.minimal_edit();
+    let is_del = repl.is_empty() && e_end > e_start;
+    let is_ins = e_start == e_end && !repl.is_empty();
+    if !is_del && !is_ins {
+        return span;
+    }
+    let mut pad: u64 = 256;
+    loop {
+        let win_start = e_start.saturating_sub(pad);
+        let win_end = (e_end + pad).min(seq_len);
+        if win_end <= win_start || e_end > win_end {
+            return span;
+        }
+        // Safe: callers verified `chrom` is in the FASTA and the window lies within `seq_len`.
+        let Ok(raw) = reader.fetch_seq(chrom, win_start as usize, (win_end - 1) as usize) else {
+            return span;
+        };
+        if raw.len() as u64 != win_end - win_start {
+            return span;
+        }
+        let r: Vec<u8> = raw.iter().map(u8::to_ascii_uppercase).collect();
+        let at = |p: u64| r[(p - win_start) as usize];
+        let (lo, hi) = if is_del {
+            // Deleting [s, e) equals deleting [s+1, e+1) iff ref[s] == ref[e].
+            let (mut s, mut e) = (e_start, e_end);
+            while e < win_end && at(s) == at(e) {
+                s += 1;
+                e += 1;
+            }
+            let hi = e;
+            let (mut s, mut e) = (e_start, e_end);
+            while s > win_start && at(s - 1) == at(e - 1) {
+                s -= 1;
+                e -= 1;
+            }
+            (s, hi)
+        } else {
+            // Inserting I before ref[i] equals inserting rot(I) before ref[i+1] iff ref[i] == I[0].
+            let n = repl.len();
+            let (mut i, mut k) = (e_start, 0usize);
+            while i < win_end && at(i) == repl[k % n] {
+                i += 1;
+                k += 1;
+            }
+            let hi = i;
+            let (mut i, mut k) = (e_start, 0usize);
+            while i > win_start && at(i - 1) == repl[n - 1 - (k % n)] {
+                i -= 1;
+                k += 1;
+            }
+            (i, hi)
+        };
+        let hit_edge = (lo == win_start && win_start > 0) || (hi == win_end && win_end < seq_len);
+        if hit_edge && pad < MAX_FLEX_PAD {
+            pad *= 4;
+            continue;
+        }
+        return (lo.saturating_sub(1).min(span.0), (hi + 1).min(seq_len).max(span.1));
+    }
+}
+
+/// Canonical (maximally left-shifted) minimal edit `(start, end, repl)` for a single variant.
+/// Two non-symbolic single variants produce the exact same mutated haplotype on the reference
+/// iff they have the same canonical edit. Returns `None` for symbolic alleles, no-op alleles,
+/// out-of-bounds keys, or when an indel's REF does not match the FASTA sequence.
+pub(crate) fn canonical_edit(
+    reader: &faidx::Reader,
+    chrom: &str,
+    seq_len: u64,
+    key: &VariantKey,
+) -> Option<(u64, u64, Vec<u8>)> {
+    if is_symbolic(&key.alt_allele) || key.ref_allele.is_empty() || key.alt_allele.is_empty() {
+        return None;
+    }
+    let (e_start, e_end, repl) = key.minimal_edit();
+    let is_del = repl.is_empty() && e_end > e_start;
+    let is_ins = e_start == e_end && !repl.is_empty();
+    if !is_del && !is_ins {
+        if e_start == e_end && repl.is_empty() {
+            return None;
+        }
+        return Some((e_start, e_end, repl.to_vec()));
+    }
+    let (key_s, key_e) = key.span();
+    if key_e > seq_len || e_end > seq_len {
+        return None;
+    }
+    let mut pad: u64 = 256;
+    loop {
+        let win_start = e_start.min(key_s).saturating_sub(pad);
+        let win_end = e_end.max(key_e).min(seq_len);
+        if win_end <= win_start || key_e > win_end || e_end > win_end {
+            return None;
+        }
+        // Safe: callers verified `chrom` is in the FASTA and the window lies within `seq_len`.
+        let Ok(raw) = reader.fetch_seq(chrom, win_start as usize, (win_end - 1) as usize) else {
+            return None;
+        };
+        if raw.len() as u64 != win_end - win_start {
+            return None;
+        }
+        let r: Vec<u8> = raw.iter().map(u8::to_ascii_uppercase).collect();
+        let expected_ref = &r[(key_s - win_start) as usize..(key_e - win_start) as usize];
+        if expected_ref != key.ref_allele.as_bytes() {
+            return None;
+        }
+        let at = |p: u64| r[(p - win_start) as usize];
+        if is_del {
+            let (mut s, mut e) = (e_start, e_end);
+            while s > win_start && at(s - 1) == at(e - 1) {
+                s -= 1;
+                e -= 1;
+            }
+            if s == win_start && win_start > 0 && pad < MAX_FLEX_PAD {
+                pad *= 4;
+                continue;
+            }
+            return Some((s, e, Vec::new()));
+        } else {
+            let mut ins = repl.to_vec();
+            let n = ins.len();
+            let (mut i, mut k) = (e_start, 0usize);
+            while i > win_start && at(i - 1) == ins[n - 1 - (k % n)] {
+                i -= 1;
+                k += 1;
+            }
+            if i == win_start && win_start > 0 && pad < MAX_FLEX_PAD {
+                pad *= 4;
+                continue;
+            }
+            ins.rotate_right(k % n);
+            return Some((i, i, ins));
+        }
+    }
+}
+
+/// A cluster's A variants, B variants and reference window `[start, end)`.
+type Cluster = (Vec<HapVariant>, Vec<HapVariant>, (u64, u64));
+
+/// Group nearby variants from A and B into superlocus clusters: variants whose (flexible)
+/// spans lie within `HAP_WINDOW_BP` of each other are chained together. Only clusters with
+/// variants on both sides are returned.
+fn build_clusters(
+    a_vars: &[HapVariant],
+    a_spans: &[(u64, u64)],
+    b_vars: &[HapVariant],
+    b_spans: &[(u64, u64)],
+) -> Vec<Cluster> {
+    #[derive(Clone, Copy)]
+    enum Side {
+        A,
+        B,
+    }
+    let mut tagged: Vec<(u64, u64, Side, usize)> = Vec::with_capacity(a_vars.len() + b_vars.len());
+    tagged.extend(a_spans.iter().enumerate().map(|(i, &(s, e))| (s, e, Side::A, i)));
+    tagged.extend(b_spans.iter().enumerate().map(|(i, &(s, e))| (s, e, Side::B, i)));
+    tagged.sort_unstable_by_key(|&(s, e, _, _)| (s, e));
+
+    let mut clusters = Vec::new();
+    let mut cur_a = Vec::new();
+    let mut cur_b = Vec::new();
+    let mut cur: Option<(u64, u64)> = None;
+
+    for (s, e, side, idx) in tagged {
+        match cur {
+            Some((c_start, c_end)) if s <= c_end.saturating_add(HAP_WINDOW_BP) => {
+                cur = Some((c_start, c_end.max(e)));
+            }
+            Some(bounds) => {
+                if !cur_a.is_empty() && !cur_b.is_empty() {
+                    clusters.push((std::mem::take(&mut cur_a), std::mem::take(&mut cur_b), bounds));
+                } else {
+                    cur_a.clear();
+                    cur_b.clear();
+                }
+                cur = Some((s, e));
+            }
+            None => cur = Some((s, e)),
+        }
+        match side {
+            Side::A => cur_a.push(a_vars[idx].clone()),
+            Side::B => cur_b.push(b_vars[idx].clone()),
+        }
+    }
+    if let Some(bounds) = cur
+        && !cur_a.is_empty()
+        && !cur_b.is_empty()
+    {
+        clusters.push((cur_a, cur_b, bounds));
+    }
+    clusters
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn hv(id: usize, pos: u64, ref_a: &str, alt_a: &str, gt: GenotypeClass) -> HapVariant {
+        HapVariant {
+            id,
+            shared_id: None,
+            key: VariantKey {
+                pos,
+                ref_allele: ref_a.to_string(),
+                alt_allele: alt_a.to_string(),
+            },
+            gt,
+        }
+    }
+
+    fn hv_shared(
+        id: usize,
+        shared_id: usize,
+        pos: u64,
+        ref_a: &str,
+        alt_a: &str,
+        gt: GenotypeClass,
+    ) -> HapVariant {
+        HapVariant {
+            shared_id: Some(shared_id),
+            ..hv(id, pos, ref_a, alt_a, gt)
+        }
+    }
+
+    fn allele(a: &[HapVariant], b: &[HapVariant], start: u64, seq: &[u8]) -> Option<HaplotypeMatch> {
+        match reconcile_cluster_with_ref_outcome(
+            a,
+            b,
+            start,
+            seq,
+            MatchMode::Allele,
+            MAX_STATES_PER_STEP,
+        ) {
+            ClusterOutcome::Matched(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn test_two_snps_equal_mnv_het_and_hom() {
+        let ref_seq = b"ACGTACGT";
+        let a = vec![
+            hv(0, 101, "C", "T", GenotypeClass::Het),
+            hv(1, 102, "G", "A", GenotypeClass::Het),
+        ];
+        let b = vec![hv(10, 101, "CG", "TA", GenotypeClass::Het)];
+        let m = reconcile_cluster_with_ref(&a, &b, 100, ref_seq).expect("expected match");
+        assert_eq!(m.a_ids, vec![0, 1]);
+        assert_eq!(m.b_ids, vec![10]);
+
+        // Different zygosity (het SNPs vs hom MNV) must NOT match at genotype level...
+        let b_hom = vec![hv(10, 101, "CG", "TA", GenotypeClass::HomAlt)];
+        assert_eq!(reconcile_cluster_with_ref(&a, &b_hom, 100, ref_seq), None);
+        // ...but does match at allele level (squashed ploidy).
+        let m = allele(&a, &b_hom, 100, ref_seq).expect("allele-level match");
+        assert_eq!(m.a_ids, vec![0, 1]);
+        assert_eq!(m.b_ids, vec![10]);
+    }
+
+    #[test]
+    fn test_trans_hets_do_not_match_cis_mnv_at_genotype_level() {
+        // A: two hets that, when placed on different haplotypes, cannot form B's single het MNV;
+        // genotype mode must find the cis placement, and a HomAlt + Het pair cannot match a het MNV.
+        let ref_seq = b"ACGTACGT";
+        let a = vec![
+            hv(0, 101, "C", "T", GenotypeClass::HomAlt),
+            hv(1, 102, "G", "A", GenotypeClass::Het),
+        ];
+        let b = vec![hv(10, 101, "CG", "TA", GenotypeClass::Het)];
+        assert_eq!(reconcile_cluster_with_ref(&a, &b, 100, ref_seq), None);
+    }
+
+    #[test]
+    fn test_tier2_subset_matching_ignores_nearby_fp() {
+        let ref_seq = b"ACGTACGTAC";
+        let a = vec![
+            hv(0, 101, "C", "T", GenotypeClass::Het),
+            hv(1, 102, "G", "A", GenotypeClass::Het),
+            hv(2, 108, "A", "G", GenotypeClass::Het),
+        ];
+        let b = vec![
+            hv(10, 101, "CG", "TA", GenotypeClass::Het),
+            hv(11, 106, "G", "C", GenotypeClass::Het),
+        ];
+        let m = reconcile_cluster_with_ref(&a, &b, 100, ref_seq).expect("expected subset match");
+        assert_eq!(m.a_ids, vec![0, 1]);
+        assert_eq!(m.b_ids, vec![10]);
+    }
+
+    #[test]
+    fn test_snp_plus_indel_equals_complex_indel_same_anchor() {
+        let ref_seq = b"ATGCTAGC";
+        let a = vec![
+            hv(0, 100, "A", "G", GenotypeClass::HomAlt),
+            hv(1, 100, "A", "ATT", GenotypeClass::HomAlt),
+        ];
+        let b = vec![hv(10, 100, "A", "GTT", GenotypeClass::HomAlt)];
+        let m = reconcile_cluster_with_ref(&a, &b, 100, ref_seq).expect("expected SNP+INS match");
+        assert_eq!(m.a_ids, vec![0, 1]);
+        assert_eq!(m.b_ids, vec![10]);
+
+        let a2 = vec![
+            hv(0, 100, "A", "G", GenotypeClass::Het),
+            hv(1, 100, "ATG", "A", GenotypeClass::Het),
+        ];
+        let b2 = vec![hv(10, 100, "ATG", "G", GenotypeClass::Het)];
+        let m2 = reconcile_cluster_with_ref(&a2, &b2, 100, ref_seq).expect("expected SNP+DEL match");
+        assert_eq!(m2.a_ids, vec![0, 1]);
+        assert_eq!(m2.b_ids, vec![10]);
+    }
+
+    #[test]
+    fn test_shifted_homopolymer_indel_and_two_snps_vs_indel() {
+        let ref_seq = b"CAAAAAAGTTTT";
+        let a = vec![hv(0, 100, "CA", "C", GenotypeClass::Het)];
+        let b = vec![hv(10, 105, "AA", "A", GenotypeClass::Het)];
+        let m = reconcile_cluster_with_ref(&a, &b, 100, ref_seq).expect("expected shifted indel match");
+        assert_eq!(m.a_ids, vec![0]);
+        assert_eq!(m.b_ids, vec![10]);
+
+        let ref2 = b"CATG";
+        let a2 = vec![
+            hv(0, 100, "CA", "C", GenotypeClass::Het),
+            hv(1, 102, "T", "TT", GenotypeClass::Het),
+        ];
+        let b2 = vec![hv(10, 101, "A", "T", GenotypeClass::Het)];
+        let m2 = reconcile_cluster_with_ref(&a2, &b2, 100, ref2).expect("expected DEL+INS == SNP");
+        assert_eq!(m2.a_ids, vec![0, 1]);
+        assert_eq!(m2.b_ids, vec![10]);
+    }
+
+    #[test]
+    fn test_compound_gt_mismatch_reconciles_but_isolated_gt_mismatch_does_not() {
+        let ref_seq = b"ACGT";
+        let a = vec![
+            hv_shared(0, 99, 100, "A", "G", GenotypeClass::HomAlt),
+            hv(1, 101, "C", "T", GenotypeClass::Het),
+        ];
+        let b = vec![
+            hv_shared(0, 99, 100, "A", "G", GenotypeClass::Het),
+            hv(2, 100, "AC", "GT", GenotypeClass::Het),
+        ];
+        let m = reconcile_cluster_with_ref(&a, &b, 100, ref_seq).expect("expected compound gt match");
+        assert_eq!(m.a_ids, vec![0, 1]);
+        assert_eq!(m.b_ids, vec![0, 2]);
+
+        let a_iso = vec![hv_shared(0, 99, 100, "A", "G", GenotypeClass::Het)];
+        let b_iso = vec![hv_shared(0, 99, 100, "A", "G", GenotypeClass::HomAlt)];
+        assert_eq!(reconcile_cluster_with_ref(&a_iso, &b_iso, 100, ref_seq), None);
+    }
+
+    #[test]
+    fn test_trans_compound_het() {
+        let ref_seq = b"ATGCA";
+        let a = vec![
+            hv(0, 100, "A", "G", GenotypeClass::Het),
+            hv(1, 100, "ATG", "A", GenotypeClass::Het),
+        ];
+        let b = vec![
+            hv(10, 100, "ATG", "GTG", GenotypeClass::Het),
+            hv(11, 100, "ATG", "A", GenotypeClass::Het),
+        ];
+        let m = reconcile_cluster_with_ref(&a, &b, 100, ref_seq).expect("expected trans match");
+        assert_eq!(m.a_ids, vec![0, 1]);
+        assert_eq!(m.b_ids, vec![10, 11]);
+    }
+
+    #[test]
+    fn test_half_call_is_excluded_not_cluster_killing() {
+        // A half-call in the cluster must not prevent the rest of the cluster from matching.
+        let ref_seq = b"ACGTACGTAC";
+        let a = vec![
+            hv(0, 101, "C", "T", GenotypeClass::Het),
+            hv(1, 102, "G", "A", GenotypeClass::Het),
+            hv(2, 107, "T", "C", GenotypeClass::HalfCall),
+        ];
+        let b = vec![hv(10, 101, "CG", "TA", GenotypeClass::Het)];
+        let m = reconcile_cluster_with_ref(&a, &b, 100, ref_seq).expect("match despite half-call");
+        assert_eq!(m.a_ids, vec![0, 1]);
+        assert_eq!(m.b_ids, vec![10]);
+    }
+
+    #[test]
+    fn test_dense_cluster_is_tractable() {
+        // 40 alternating het SNPs on A vs the same changes as 20 het 2bp MNVs on B (all cis).
+        // The old per-side subset enumeration (3^40 states) could not evaluate this cluster.
+        let ref_seq: Vec<u8> = b"AC".repeat(60);
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for k in 0..20u64 {
+            let p = 100 + 4 * k;
+            a.push(hv(2 * k as usize, p, "A", "G", GenotypeClass::Het));
+            a.push(hv(2 * k as usize + 1, p + 1, "C", "T", GenotypeClass::Het));
+            b.push(hv(1000 + k as usize, p, "AC", "GT", GenotypeClass::Het));
+        }
+        let m = reconcile_cluster_with_ref(&a, &b, 100, &ref_seq).expect("dense cluster match");
+        assert_eq!(m.a_ids.len(), 40);
+        assert_eq!(m.b_ids.len(), 20);
+    }
+
+    #[test]
+    fn test_reconcile_contig_with_real_fasta_and_faidx() {
+        let dir = tempdir().unwrap();
+        let fa = dir.path().join("ref.fa");
+        fs::write(&fa, ">chr1\nCCCCCCCCCCAAAAAAAAAAACGTACGTAC\n").unwrap();
+
+        let a = vec![
+            hv(0, 9, "CA", "C", GenotypeClass::Het),
+            hv(1, 21, "C", "T", GenotypeClass::Het),
+            hv(2, 22, "G", "A", GenotypeClass::Het),
+        ];
+        let b = vec![
+            hv(10, 18, "AA", "A", GenotypeClass::Het),
+            hv(11, 21, "CG", "TA", GenotypeClass::Het),
+        ];
+
+        let mut summary = HaplotypeSummary::default();
+        let matches =
+            reconcile_contig_with_fasta(&fa, "chr1", &a, &b, MatchMode::Genotype, &mut summary)
+                .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].a_ids, vec![0, 1, 2]);
+        assert_eq!(matches[0].b_ids, vec![10, 11]);
+        assert_eq!(summary.matched_a_variants, 3);
+        assert_eq!(summary.matched_b_variants, 2);
+    }
+
+    #[test]
+    fn test_shifted_indel_in_long_repeat_beyond_cluster_window() {
+        // A 120 bp (AC)n repeat: A places a 2 bp deletion at the left end, B at the right end,
+        // ~118 bp apart (> HAP_WINDOW_BP). Clustering on the slide range must still pair them.
+        let dir = tempdir().unwrap();
+        let fa = dir.path().join("ref.fa");
+        fs::write(&fa, format!(">chr1\nG{}TTTTTTTTTT\n", "AC".repeat(60))).unwrap();
+        let a = vec![hv(0, 0, "GAC", "G", GenotypeClass::Het)];
+        let b = vec![hv(10, 118, "CAC", "C", GenotypeClass::Het)];
+        let a_ins = vec![hv(1, 0, "G", "GAC", GenotypeClass::HomAlt)];
+        let b_ins = vec![hv(11, 120, "C", "CAC", GenotypeClass::HomAlt)];
+
+        let mut summary = HaplotypeSummary::default();
+        let m = reconcile_contig_with_fasta(&fa, "chr1", &a, &b, MatchMode::Genotype, &mut summary)
+            .unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].a_ids.clone(), m[0].b_ids.clone()), (vec![0], vec![10]));
+
+        let m = reconcile_contig_with_fasta(
+            &fa,
+            "chr1",
+            &a_ins,
+            &b_ins,
+            MatchMode::Genotype,
+            &mut summary,
+        )
+        .unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].a_ids.clone(), m[0].b_ids.clone()), (vec![1], vec![11]));
+    }
+
+    #[test]
+    fn test_missing_contig_in_fasta_skips_cleanly_without_crashing() {
+        let dir = tempdir().unwrap();
+        let fa = dir.path().join("only_chrX.fa");
+        fs::write(&fa, ">chrX\nACGTACGTACGT\n").unwrap();
+
+        let a = vec![hv(0, 1, "C", "T", GenotypeClass::Het)];
+        let b = vec![hv(10, 1, "CG", "TA", GenotypeClass::Het)];
+
+        let mut summary = HaplotypeSummary::default();
+        let matches =
+            reconcile_contig_with_fasta(&fa, "chr1", &a, &b, MatchMode::Genotype, &mut summary)
+                .unwrap();
+        assert!(matches.is_empty());
+        assert_eq!(summary.contigs_missing_in_fasta, vec!["chr1".to_string()]);
+        assert_eq!(summary.unevaluated_a_variants, 1);
+    }
+
+    #[test]
+    fn test_state_cap_and_ref_mismatch_reported_explicitly() {
+        let ref_seq = b"ACGTACGTACGTACGTACGT";
+        let a_many: Vec<HapVariant> = (0..6)
+            .map(|i| {
+                let r = ref_seq[i * 2] as char;
+                let alt = if r == 'A' { "G" } else { "A" };
+                hv(i, 100 + (i as u64) * 2, &r.to_string(), alt, GenotypeClass::Het)
+            })
+            .collect();
+        let b_one = vec![hv(10, 100, "A", "G", GenotypeClass::Het)];
+        assert_eq!(
+            reconcile_cluster_with_ref_outcome(
+                &a_many,
+                &b_one,
+                100,
+                ref_seq,
+                MatchMode::Genotype,
+                1
+            ),
+            ClusterOutcome::TooLarge
+        );
+
+        let a_bad_ref = vec![hv(0, 100, "G", "T", GenotypeClass::Het)]; // ref at 100 is 'A'
+        assert_eq!(
+            reconcile_cluster_with_ref_outcome(
+                &a_bad_ref,
+                &b_one,
+                100,
+                ref_seq,
+                MatchMode::Genotype,
+                1000
+            ),
+            ClusterOutcome::RefMismatch
+        );
+    }
+
+    #[test]
+    fn test_canonical_edit_left_shifts_indels_and_rotates_insertions() {
+        let dir = tempdir().unwrap();
+        let fa = dir.path().join("ref.fa");
+        // 0: G, 1..13: ACACACACACAC (6x AC), 13..23: TTTTTTTTTT
+        let seq = format!("G{}{}", "AC".repeat(6), "T".repeat(10));
+        fs::write(&fa, format!(">chr1\n{seq}\n")).unwrap();
+        let reader = faidx::Reader::from_path(&fa).unwrap();
+        let seq_len = reader.fetch_seq_len("chr1");
+
+        // Shifted 2bp deletions in (AC)n repeat must share the same canonical edit.
+        let del_left = VariantKey {
+            pos: 0,
+            ref_allele: "GAC".to_string(),
+            alt_allele: "G".to_string(),
+        };
+        let del_mid = VariantKey {
+            pos: 4,
+            ref_allele: "CAC".to_string(),
+            alt_allele: "C".to_string(),
+        };
+        let del_right = VariantKey {
+            pos: 10,
+            ref_allele: "CAC".to_string(),
+            alt_allele: "C".to_string(),
+        };
+        let c1 = canonical_edit(&reader, "chr1", seq_len, &del_left).unwrap();
+        let c2 = canonical_edit(&reader, "chr1", seq_len, &del_mid).unwrap();
+        let c3 = canonical_edit(&reader, "chr1", seq_len, &del_right).unwrap();
+        assert_eq!(c1, (1, 3, Vec::new()));
+        assert_eq!(c1, c2);
+        assert_eq!(c1, c3);
+
+        // Shifted 2bp insertions (AC vs CA at odd/even offset) must rotate to the same canonical edit.
+        let ins_left = VariantKey {
+            pos: 0,
+            ref_allele: "G".to_string(),
+            alt_allele: "GAC".to_string(),
+        };
+        let ins_odd = VariantKey {
+            pos: 3,
+            ref_allele: "A".to_string(),
+            alt_allele: "ACA".to_string(),
+        };
+        let ins_right = VariantKey {
+            pos: 12,
+            ref_allele: "C".to_string(),
+            alt_allele: "CAC".to_string(),
+        };
+        let i1 = canonical_edit(&reader, "chr1", seq_len, &ins_left).unwrap();
+        let i2 = canonical_edit(&reader, "chr1", seq_len, &ins_odd).unwrap();
+        let i3 = canonical_edit(&reader, "chr1", seq_len, &ins_right).unwrap();
+        assert_eq!(i1, (1, 1, b"AC".to_vec()));
+        assert_eq!(i1, i2);
+        assert_eq!(i1, i3);
+
+        // 1bp vs 2bp deletion in homopolymer must have distinct canonical edits.
+        let t_del1 = VariantKey {
+            pos: 12,
+            ref_allele: "CT".to_string(),
+            alt_allele: "C".to_string(),
+        };
+        let t_del1_right = VariantKey {
+            pos: 21,
+            ref_allele: "TT".to_string(),
+            alt_allele: "T".to_string(),
+        };
+        let t_del2 = VariantKey {
+            pos: 12,
+            ref_allele: "CTT".to_string(),
+            alt_allele: "C".to_string(),
+        };
+        assert_eq!(
+            canonical_edit(&reader, "chr1", seq_len, &t_del1),
+            canonical_edit(&reader, "chr1", seq_len, &t_del1_right)
+        );
+        assert_ne!(
+            canonical_edit(&reader, "chr1", seq_len, &t_del1),
+            canonical_edit(&reader, "chr1", seq_len, &t_del2)
+        );
+
+        // REF mismatch returns None.
+        let bad_ref = VariantKey {
+            pos: 12,
+            ref_allele: "GT".to_string(),
+            alt_allele: "G".to_string(),
+        };
+        assert_eq!(canonical_edit(&reader, "chr1", seq_len, &bad_ref), None);
+    }
+}

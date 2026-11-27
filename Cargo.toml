@@ -1,0 +1,22 @@
+[package]
+name = "vcfcmp"
+version = "0.1.0"
+edition = "2024"
+description = "Compare VCF/VCF.GZ/BCF files with genotype, filter, region-boundary, overlap, and vep-rs annotation support"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+flate2 = "1.0"
+rayon = "1.10"
+rust-htslib = "1"
+rust-lapper = "2"
+tempfile = "3.14"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+vep-cli = { path = "third_party/vep-rs/crates/vep-cli", default-features = false }
+vep-core = { path = "third_party/vep-rs/crates/vep-core" }
+
+[dev-dependencies]
+assert_cmd = "2.0"
+predicates = "3.1"
