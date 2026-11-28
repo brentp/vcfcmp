@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -77,18 +77,14 @@ impl RegionSet {
 
     /// Parse a 0-based half-open BED file (plain text or gzip-compressed).
     pub fn from_bed_file(path: &Path) -> Result<Self> {
-        let mut file =
-            File::open(path).with_context(|| format!("Failed to open BED file {:?}", path))?;
-        let mut magic = [0u8; 2];
-        let n = file.read(&mut magic)?;
-        let is_gz = n == 2 && magic == [0x1f, 0x8b];
-
         let file =
-            File::open(path).with_context(|| format!("Failed to reopen BED file {:?}", path))?;
+            File::open(path).with_context(|| format!("Failed to open BED file {:?}", path))?;
+        let mut buf = BufReader::new(file);
+        let is_gz = buf.fill_buf()?.starts_with(&[0x1f, 0x8b]);
         let reader: Box<dyn BufRead> = if is_gz {
-            Box::new(BufReader::new(MultiGzDecoder::new(file)))
+            Box::new(BufReader::new(MultiGzDecoder::new(buf)))
         } else {
-            Box::new(BufReader::new(file))
+            Box::new(buf)
         };
 
         let mut raw: HashMap<String, Vec<(u64, u64)>> = HashMap::new();

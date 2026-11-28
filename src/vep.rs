@@ -362,45 +362,23 @@ fn parse_vep_vcf(path: &Path) -> Result<HashMap<(String, VariantKey), VepAnnotat
         };
 
         let mut best: Option<(u8, VepAnnotation)> = None;
+        fn csq_field<'a>(fields: &[&'a str], idx: Option<usize>) -> &'a str {
+            idx.and_then(|i| fields.get(i)).copied().unwrap_or("")
+        }
+        let non_empty = |s: &str| if s.is_empty() { "." } else { s }.to_string();
         for raw in csq_entries.iter() {
             let s = String::from_utf8_lossy(raw);
             for item in s.split(',') {
                 let fields: Vec<&str> = item.split('|').collect();
-                let impact = csq_cols
-                    .impact_idx
-                    .and_then(|i| fields.get(i))
-                    .copied()
-                    .unwrap_or("")
-                    .to_string();
-                let consequence = csq_cols
-                    .consequence_idx
-                    .and_then(|i| fields.get(i))
-                    .copied()
-                    .unwrap_or("")
-                    .to_string();
-                let symbol = csq_cols
-                    .symbol_idx
-                    .and_then(|i| fields.get(i))
-                    .copied()
-                    .unwrap_or("")
-                    .to_string();
-
-                let rank = impact_rank(&impact);
-                let replace = match &best {
-                    None => true,
-                    Some((best_rank, _)) => rank > *best_rank,
-                };
-                if replace {
+                let impact = csq_field(&fields, csq_cols.impact_idx);
+                let rank = impact_rank(impact);
+                if best.as_ref().is_none_or(|(best_rank, _)| rank > *best_rank) {
                     best = Some((
                         rank,
                         VepAnnotation {
-                            impact: if impact.is_empty() { ".".to_string() } else { impact },
-                            consequence: if consequence.is_empty() {
-                                ".".to_string()
-                            } else {
-                                consequence
-                            },
-                            symbol: if symbol.is_empty() { ".".to_string() } else { symbol },
+                            impact: non_empty(impact),
+                            consequence: non_empty(csq_field(&fields, csq_cols.consequence_idx)),
+                            symbol: non_empty(csq_field(&fields, csq_cols.symbol_idx)),
                         },
                     ));
                 }

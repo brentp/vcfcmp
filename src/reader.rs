@@ -49,7 +49,7 @@ pub struct VcfSource {
     pub meta: VcfMeta,
     filter_interner: HashMap<String, Arc<str>>,
     pass_str: Arc<str>,
-    pending: Option<(String, Vec<VariantRecord>)>,
+    pending: Option<(String, VariantRecord)>,
     finished_contigs: HashSet<String>,
     pub stats: ReadStats,
     eof: bool,
@@ -229,11 +229,9 @@ impl VcfSource {
         let mut current_chrom: Option<String> = None;
         let mut contig_map: HashMap<VariantKey, VariantRecord> = HashMap::new();
 
-        if let Some((chrom, vars)) = self.pending.take() {
+        if let Some((chrom, var)) = self.pending.take() {
             current_chrom = Some(chrom);
-            for var in vars {
-                insert_dedup(&mut contig_map, var, &mut self.stats.duplicates);
-            }
+            insert_dedup(&mut contig_map, var, &mut self.stats.duplicates);
         }
 
         let mut record = match self.reader.as_ref() {
@@ -280,10 +278,9 @@ impl VcfSource {
             )
             .into_owned();
 
-            let parsed = self.parse_record(&record, &chrom, sample_idx)?;
-            if parsed.is_empty() {
+            let Some(var) = self.parse_record(&record, &chrom, sample_idx)? else {
                 continue;
-            }
+            };
 
             match &current_chrom {
                 None => {
@@ -293,14 +290,10 @@ impl VcfSource {
                         );
                     }
                     current_chrom = Some(chrom);
-                    for var in parsed {
-                        insert_dedup(&mut contig_map, var, &mut self.stats.duplicates);
-                    }
+                    insert_dedup(&mut contig_map, var, &mut self.stats.duplicates);
                 }
                 Some(cur) if cur == &chrom => {
-                    for var in parsed {
-                        insert_dedup(&mut contig_map, var, &mut self.stats.duplicates);
-                    }
+                    insert_dedup(&mut contig_map, var, &mut self.stats.duplicates);
                 }
                 Some(_) => {
                     if self.finished_contigs.contains(&chrom) {
@@ -308,7 +301,7 @@ impl VcfSource {
                             "Input VCF/BCF is not grouped by contig: contig '{chrom}' appeared again after another contig (sort inputs first)"
                         );
                     }
-                    self.pending = Some((chrom, parsed));
+                    self.pending = Some((chrom, var));
                     let finished = current_chrom.take().unwrap();
                     self.finished_contigs.insert(finished.clone());
                     return Ok(Some((finished, contig_map)));
@@ -326,18 +319,25 @@ impl VcfSource {
         record: &bcf::Record,
         chrom: &str,
         sample_idx: Option<usize>,
-    ) -> Result<Vec<VariantRecord>> {
+    ) -> Result<Option<VariantRecord>> {
         let alleles = record.alleles();
         if alleles.len() < 2 {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let pos = record.pos();
         if pos < 0 {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let pos = pos as u64;
-        let real_alts = alleles.iter().skip(1).filter(|a| !is_placeholder_alt(a)).count();
-        if real_alts > 1 {
+        let mut real_alts = alleles
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, a)| !is_placeholder_alt(a));
+        let Some((alt_i, alt_bytes)) = real_alts.next() else {
+            return Ok(None);
+        };
+        if real_alts.next().is_some() {
             let alts: Vec<String> = alleles[1..]
                 .iter()
                 .map(|a| String::from_utf8_lossy(a).into_owned())
@@ -350,7 +350,53 @@ impl VcfSource {
                 alts.join(",")
             );
         }
-        let ref_allele = alleles[0];
+
+        // Parse sample GT / DP / GQ if in sample mode.
+        // Records lacking FORMAT/GT (common in some SV/CNV callers) are skipped and counted.
+        let (gt_class, dp, gq) = if let Some(sidx) = sample_idx {
+            let Ok(gts) = record.genotypes() else {
+                self.stats.missing_gt += 1;
+                return Ok(None);
+            };
+            let gt = gts.get(sidx);
+            let ploidy = gt.len();
+            let mut alt_count = 0usize;
+            let mut miss_count = 0usize;
+            for a in gt.iter() {
+                match *a {
+                    GenotypeAllele::Unphased(i) | GenotypeAllele::Phased(i)
+                        if i as usize == alt_i =>
+                    {
+                        alt_count += 1;
+                    }
+                    GenotypeAllele::UnphasedMissing | GenotypeAllele::PhasedMissing => {
+                        miss_count += 1;
+                    }
+                    _ => {}
+                }
+            }
+            if alt_count == 0 {
+                // Sample does not carry this ALT allele (0/0, ./., or carrier of another ALT).
+                return Ok(None);
+            }
+            let gt_class = match (ploidy, alt_count, miss_count) {
+                (1, 1, _) => GenotypeClass::HaploidAlt,
+                (2, 2, _) => GenotypeClass::HomAlt,
+                (2, 1, 0) => GenotypeClass::Het,
+                (2, 1, 1) => GenotypeClass::HalfCall,
+                _ => GenotypeClass::Polyploid {
+                    alt_count: alt_count as u8,
+                    ploidy: ploidy as u8,
+                },
+            };
+            (
+                gt_class,
+                extract_format_int(record, b"DP", sidx),
+                extract_format_int(record, b"GQ", sidx),
+            )
+        } else {
+            (GenotypeClass::SiteOnly, extract_info_int(record, b"DP"), None)
+        };
 
         // FILTER: empty (.) or PASS-only is treated as PASS.
         let mut filter_names: Vec<String> = Vec::new();
@@ -360,80 +406,19 @@ impl VcfSource {
                 filter_names.push(name);
             }
         }
-        let is_pass = filter_names.is_empty();
-        let filter_arc = if is_pass {
+        let filter = if filter_names.is_empty() {
             Arc::clone(&self.pass_str)
         } else {
             self.intern_filter(filter_names.join(";"))
         };
 
-        // Parse sample GT / DP / GQ if in sample mode.
-        // Records lacking FORMAT/GT (common in some SV/CNV callers) are skipped and counted.
-        let (gt_alleles, dp, gq) = if let Some(sidx) = sample_idx {
-            let gts = match record.genotypes() {
-                Ok(g) => g,
-                Err(_) => {
-                    self.stats.missing_gt += 1;
-                    return Ok(Vec::new());
-                }
-            };
-            let gt = gts.get(sidx);
-            let parsed: Vec<Option<usize>> = gt
-                .iter()
-                .map(|a| match *a {
-                    GenotypeAllele::Unphased(i) | GenotypeAllele::Phased(i) => Some(i as usize),
-                    GenotypeAllele::UnphasedMissing | GenotypeAllele::PhasedMissing => None,
-                })
-                .collect();
-            let dp = extract_format_int(record, b"DP", sidx);
-            let gq = extract_format_int(record, b"GQ", sidx);
-            (Some(parsed), dp, gq)
-        } else {
-            let dp = extract_info_int(record, b"DP");
-            (None, dp, None)
-        };
-
-        let mut out = Vec::new();
-        for (alt_i, alt_bytes) in alleles.iter().enumerate().skip(1) {
-            // Skip spanning deletions and gVCF <NON_REF> / <*> placeholders.
-            if is_placeholder_alt(alt_bytes) {
-                continue;
-            }
-
-            let gt_class = if let Some(ref parsed_gt) = gt_alleles {
-                let ploidy = parsed_gt.len();
-                let alt_count = parsed_gt.iter().filter(|a| **a == Some(alt_i)).count();
-                let miss_count = parsed_gt.iter().filter(|a| a.is_none()).count();
-                if alt_count == 0 {
-                    // Sample does not carry this ALT allele (0/0, ./., or carrier of another ALT).
-                    continue;
-                }
-                match (ploidy, alt_count, miss_count) {
-                    (1, 1, _) => GenotypeClass::HaploidAlt,
-                    (2, 2, _) => GenotypeClass::HomAlt,
-                    (2, 1, 0) => GenotypeClass::Het,
-                    (2, 1, 1) => GenotypeClass::HalfCall,
-                    _ => GenotypeClass::Polyploid {
-                        alt_count: alt_count as u8,
-                        ploidy: ploidy as u8,
-                    },
-                }
-            } else {
-                GenotypeClass::SiteOnly
-            };
-
-            let key = trim_variant(pos, ref_allele, alt_bytes);
-            out.push(VariantRecord {
-                key,
-                is_pass,
-                filter: Arc::clone(&filter_arc),
-                gt: gt_class,
-                dp,
-                gq,
-            });
-        }
-
-        Ok(out)
+        Ok(Some(VariantRecord {
+            key: trim_variant(pos, alleles[0], alt_bytes),
+            filter,
+            gt: gt_class,
+            dp,
+            gq,
+        }))
     }
 }
 
@@ -449,8 +434,8 @@ fn insert_dedup(
         Some(existing) => {
             *duplicates += 1;
             // Prefer PASS over filtered; if tied, keep higher GQ.
-            let replace = (!existing.is_pass && var.is_pass)
-                || (existing.is_pass == var.is_pass && var.gq > existing.gq);
+            let replace = (!existing.is_pass() && var.is_pass())
+                || (existing.is_pass() == var.is_pass() && var.gq > existing.gq);
             if replace {
                 contig_map.insert(var.key.clone(), var);
             }
@@ -583,31 +568,23 @@ impl ObservedContigs {
         b_meta: &VcfMeta,
     ) -> Result<()> {
         let toggled = toggle_chr(chrom);
-        if side_a {
-            if !b_meta.contig_set.is_empty() && !b_meta.contig_set.contains(chrom) {
-                bail!(
-                    "Contig '{chrom}' present in A records is missing from B's header (require same contigs)"
-                );
-            }
-            if self.b.contains(&toggled) {
-                bail!(
-                    "Contig naming mismatch between VCF records: A has '{chrom}' while B has '{toggled}'"
-                );
-            }
-            self.a.insert(chrom.to_string());
+        let (own_label, other_label, other_meta, own_set, other_set) = if side_a {
+            ("A", "B", b_meta, &mut self.a, &self.b)
         } else {
-            if !a_meta.contig_set.is_empty() && !a_meta.contig_set.contains(chrom) {
-                bail!(
-                    "Contig '{chrom}' present in B records is missing from A's header (require same contigs)"
-                );
-            }
-            if self.a.contains(&toggled) {
-                bail!(
-                    "Contig naming mismatch between VCF records: A has '{toggled}' while B has '{chrom}'"
-                );
-            }
-            self.b.insert(chrom.to_string());
+            ("B", "A", a_meta, &mut self.b, &self.a)
+        };
+        if !other_meta.contig_set.is_empty() && !other_meta.contig_set.contains(chrom) {
+            bail!(
+                "Contig '{chrom}' present in {own_label} records is missing from {other_label}'s header (require same contigs)"
+            );
         }
+        if other_set.contains(&toggled) {
+            let (a_name, b_name) = if side_a { (chrom, toggled.as_str()) } else { (toggled.as_str(), chrom) };
+            bail!(
+                "Contig naming mismatch between VCF records: A has '{a_name}' while B has '{b_name}'"
+            );
+        }
+        own_set.insert(chrom.to_string());
         Ok(())
     }
 
@@ -635,6 +612,30 @@ fn toggle_chr(contig: &str) -> String {
     }
 }
 
+fn find_sample(meta: &VcfMeta, label: &str, name: &str) -> Result<usize> {
+    meta.samples
+        .iter()
+        .position(|s| s == name)
+        .with_context(|| format!("Sample '{name}' not found in {label} (samples: {:?})", meta.samples))
+}
+
+fn resolve_side_sample(
+    meta: &VcfMeta,
+    label: &str,
+    flag: &str,
+    explicit: Option<&str>,
+) -> Result<(usize, String)> {
+    match explicit {
+        Some(name) => Ok((find_sample(meta, label, name)?, name.to_string())),
+        None if meta.samples.len() == 1 => Ok((0, meta.samples[0].clone())),
+        None => bail!(
+            "VCF {label} has {} samples ({:?}); specify {flag} <NAME>",
+            meta.samples.len(),
+            meta.samples
+        ),
+    }
+}
+
 /// Resolve which sample index to compare in A and B.
 pub fn resolve_sample_mode(
     a_meta: &VcfMeta,
@@ -644,67 +645,18 @@ pub fn resolve_sample_mode(
     sample_b: Option<&str>,
 ) -> Result<SampleMode> {
     if let Some(name) = sample {
-        let a_idx = a_meta
-            .samples
-            .iter()
-            .position(|s| s == name)
-            .with_context(|| format!("Sample '{name}' not found in A (samples: {:?})", a_meta.samples))?;
-        let b_idx = b_meta
-            .samples
-            .iter()
-            .position(|s| s == name)
-            .with_context(|| format!("Sample '{name}' not found in B (samples: {:?})", b_meta.samples))?;
         return Ok(SampleMode::Samples {
-            a_idx,
-            b_idx,
+            a_idx: find_sample(a_meta, "A", name)?,
+            b_idx: find_sample(b_meta, "B", name)?,
             a_name: name.to_string(),
             b_name: name.to_string(),
         });
     }
 
     if sample_a.is_some() || sample_b.is_some() {
-        let (a_idx, a_name) = match sample_a {
-            Some(name) => {
-                let idx = a_meta
-                    .samples
-                    .iter()
-                    .position(|s| s == name)
-                    .with_context(|| {
-                        format!("Sample '{name}' not found in A (samples: {:?})", a_meta.samples)
-                    })?;
-                (idx, name.to_string())
-            }
-            None if a_meta.samples.len() == 1 => (0, a_meta.samples[0].clone()),
-            None => bail!(
-                "VCF A has {} samples ({:?}); specify --sample-a <NAME>",
-                a_meta.samples.len(),
-                a_meta.samples
-            ),
-        };
-        let (b_idx, b_name) = match sample_b {
-            Some(name) => {
-                let idx = b_meta
-                    .samples
-                    .iter()
-                    .position(|s| s == name)
-                    .with_context(|| {
-                        format!("Sample '{name}' not found in B (samples: {:?})", b_meta.samples)
-                    })?;
-                (idx, name.to_string())
-            }
-            None if b_meta.samples.len() == 1 => (0, b_meta.samples[0].clone()),
-            None => bail!(
-                "VCF B has {} samples ({:?}); specify --sample-b <NAME>",
-                b_meta.samples.len(),
-                b_meta.samples
-            ),
-        };
-        return Ok(SampleMode::Samples {
-            a_idx,
-            b_idx,
-            a_name,
-            b_name,
-        });
+        let (a_idx, a_name) = resolve_side_sample(a_meta, "A", "--sample-a", sample_a)?;
+        let (b_idx, b_name) = resolve_side_sample(b_meta, "B", "--sample-b", sample_b)?;
+        return Ok(SampleMode::Samples { a_idx, b_idx, a_name, b_name });
     }
 
     match (a_meta.samples.len(), b_meta.samples.len()) {
@@ -738,11 +690,9 @@ pub fn resolve_sample_mode(
                 .collect();
             if shared.len() == 1 {
                 let name = shared[0];
-                let a_idx = a_meta.samples.iter().position(|s| s == name).unwrap();
-                let b_idx = b_meta.samples.iter().position(|s| s == name).unwrap();
                 Ok(SampleMode::Samples {
-                    a_idx,
-                    b_idx,
+                    a_idx: find_sample(a_meta, "A", name)?,
+                    b_idx: find_sample(b_meta, "B", name)?,
                     a_name: name.clone(),
                     b_name: name.clone(),
                 })

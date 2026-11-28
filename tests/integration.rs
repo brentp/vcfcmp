@@ -74,8 +74,8 @@ fn test_snpindel_core_gt_filter_overlaps_and_decomposition() {
     // 4. chr1:40 T>C: LowQual 1/1 in A, PASS 1/1 in B -> AFiltBPass
     // 5. chr1:50 A>T: LowQual 0/1 in A, LowQual 0/1 in B -> SharedFilt (omitted from TSV by default)
     // 6. chr1:60 ATG>A (DEL spanning 60..62) PASS 0/1 in A only; B has overlapping SNP chr1:61 T>C PASS 0/1 -> AOnlyPass + BOnlyPass, each listing the other!
-    // 7. chr1:80 multiallelic in A (REF=ATG, ALT=A,AG, GT=1/2 -> decomposes to 80:ATG>A 0/1 and 80:AT>A 0/1);
-    //    B has biallelic 80:ATG>A 0/1 and 80:AT>A 0/1 -> both SharedPass!
+    // 7. chr1:80 two biallelic het deletions in A (80:ATG>A 0/1 and 80:AT>A 0/1, as `bcftools norm -m -any`
+    //    would split a 1/2 record); B has the same two records -> both SharedPass!
     // 8. chr1:90 C>G 0/0 in A, absent in B -> ignored (non-carrier)
     write_file(
         &a_vcf,
@@ -93,7 +93,8 @@ chr1\t30\t.\tG\tA\t50\tPASS\t.\tGT:DP:GQ\t0/1:20:60
 chr1\t40\t.\tT\tC\t50\tLowQual\t.\tGT:DP:GQ\t1/1:15:40
 chr1\t50\t.\tA\tT\t50\tLowQual\t.\tGT:DP:GQ\t0/1:10:20
 chr1\t60\t.\tATG\tA\t50\tPASS\t.\tGT:DP:GQ\t0/1:35:90
-chr1\t80\t.\tATG\tA,AG\t50\tPASS\t.\tGT:DP:GQ\t1/2:40:99
+chr1\t80\t.\tATG\tA\t50\tPASS\t.\tGT:DP:GQ\t0/1:40:99
+chr1\t80\t.\tAT\tA\t50\tPASS\t.\tGT:DP:GQ\t0/1:40:99
 chr1\t90\t.\tC\tG\t50\tPASS\t.\tGT:DP:GQ\t0/0:30:99
 ",
     );
@@ -1582,16 +1583,34 @@ fn test_equivalent_indel_merge_respects_region_boundary() {
         ])
         .assert()
         .success()
-        // Out-of-region duplicates are neither merged nor counted.
-        .stdout(predicate::str::contains("Deduplicated alternate representations").not());
+        // Out-of-region placements are merged (they are haplotype context) but not counted.
+        .stdout(predicate::str::contains("Deduplicated alternate representations").not())
+        // A's het+het merges into one hom call at the in-region placement and matches B's
+        // merged hom call across the bound: TP(A) = TP(B) = 1.
+        .stdout(predicate::str::contains("| ALL | 1 | 1 | 0 | 0 | 1.0000 | 1.0000 | 1.0000 |"));
 
-    // The in-region placement must not be evicted in favour of the out-of-region one.
+    // The in-region placement must not be evicted in favour of the out-of-region one, and its
+    // out-of-region partner is reported (with no distance to the region bound).
     let (_, rows) = parse_tsv(&dir.path().join("boundary.variants.tsv"));
-    let got: Vec<(&str, &str, &str)> = rows
+    let got: Vec<(&str, &str, &str, &str, &str)> = rows
         .iter()
-        .map(|r| (r["pos"].as_str(), r["category"].as_str(), r["a_gt"].as_str()))
+        .map(|r| {
+            (
+                r["pos"].as_str(),
+                r["category"].as_str(),
+                r["a_gt"].as_str(),
+                r["b_gt"].as_str(),
+                r["dist_to_region_bound"].as_str(),
+            )
+        })
         .collect();
-    assert_eq!(got, vec![("10", "a_only_pass", "0/1")]);
+    assert_eq!(
+        got,
+        vec![
+            ("10", "hap_match", "1/1", ".", "1"),
+            ("19", "hap_match", ".", "1/1", "."),
+        ]
+    );
 }
 
 #[test]
@@ -1653,4 +1672,160 @@ fn test_equivalent_indel_merge_is_symmetric_and_ignores_dropped_filtered_copies(
             assert_eq!(got, want_categories, "case {name}, order {order}");
         }
     }
+}
+
+const GT_HEADER: &str = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=600>
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+";
+
+/// Write `records` (`(pos, ref, alt, gt)`, all PASS) as a single-sample VCF.
+fn write_gt_vcf(path: &Path, records: &[(u64, &str, &str, &str)]) {
+    let mut s = GT_HEADER.to_string();
+    for (pos, r, a, gt) in records {
+        s.push_str(&format!("chr1\t{pos}\t.\t{r}\t{a}\t50\tPASS\t.\tGT\t{gt}\n"));
+    }
+    write_file(path, &s);
+}
+
+fn run_snpindel(dir: &Path, prefix: &str, extra: &[&str]) -> assert_cmd::assert::Assert {
+    let prefix = dir.join(prefix);
+    let mut args = vec![
+        "snpindel".to_string(),
+        "--prefix".to_string(),
+        prefix.to_str().unwrap().to_string(),
+        "--fasta".to_string(),
+        dir.join("ref.fa").to_str().unwrap().to_string(),
+    ];
+    args.extend(extra.iter().map(ToString::to_string));
+    args.push(dir.join("a.vcf").to_str().unwrap().to_string());
+    args.push(dir.join("b.vcf").to_str().unwrap().to_string());
+    Command::cargo_bin("vcfcmp").unwrap().args(args).assert()
+}
+
+fn categories(path: &Path) -> Vec<(String, String, String, String)> {
+    let (_, rows) = parse_tsv(path);
+    rows.iter()
+        .map(|r| {
+            (
+                r["pos"].clone(),
+                r["ref"].clone(),
+                r["alt"].clone(),
+                r["category"].clone(),
+            )
+        })
+        .collect()
+}
+
+fn owned(rows: &[(&str, &str, &str, &str)]) -> Vec<(String, String, String, String)> {
+    rows.iter()
+        .map(|(p, r, a, c)| (p.to_string(), r.to_string(), a.to_string(), c.to_string()))
+        .collect()
+}
+
+#[test]
+fn test_exact_matches_are_haplotype_context() {
+    let dir = tempdir().unwrap();
+    write_fasta_with_patches(
+        &dir.path().join("ref.fa"),
+        &[("chr1", 600, &[(101, "CAAAAG"), (201, "CAGA"), (301, "CAAAAG")])],
+    );
+    write_gt_vcf(
+        &dir.path().join("a.vcf"),
+        &[
+            // 101: a 1bp deletion of the A run *before* a shared hom SNP at 103 ...
+            (101, "CA", "C", "0/1"),
+            (103, "A", "T", "1/1"),
+            // 201: CA>C is equivalent to B's GA>G only once the shared G>A at 203 makes `CAAA`.
+            (201, "CA", "C", "1/1"),
+            (203, "G", "A", "1/1"),
+            // 301: two het placements of a 1bp deletion on either side of a hom SNP are two
+            // different events, so they must not merge into one hom-alt deletion.
+            (301, "CA", "C", "0/1"),
+            (303, "A", "T", "1/1"),
+            (304, "AA", "A", "0/1"),
+        ],
+    );
+    write_gt_vcf(
+        &dir.path().join("b.vcf"),
+        &[
+            // ... versus one *after* it: `CTAAG` vs `CATAG`, different haplotypes.
+            (103, "A", "T", "1/1"),
+            (104, "AA", "A", "0/1"),
+            (203, "G", "A", "1/1"),
+            (203, "GA", "G", "1/1"),
+            (301, "CA", "C", "1/1"),
+            (303, "A", "T", "1/1"),
+        ],
+    );
+    run_snpindel(dir.path(), "ctx", &[]).success();
+    assert_eq!(
+        categories(&dir.path().join("ctx.variants.tsv")),
+        owned(&[
+            ("101", "CA", "C", "a_only_pass"),
+            ("104", "AA", "A", "b_only_pass"),
+            ("201", "CA", "C", "hap_match"),
+            ("203", "GA", "G", "hap_match"),
+            ("301", "CA", "C", "gt_mismatch"),
+            ("304", "AA", "A", "a_only_pass"),
+        ])
+    );
+}
+
+#[test]
+fn test_region_applies_after_matching() {
+    let dir = tempdir().unwrap();
+    write_fasta_with_patches(&dir.path().join("ref.fa"), &[("chr1", 600, &[(401, "CAAAAAAG")])]);
+    write_gt_vcf(
+        &dir.path().join("a.vcf"),
+        &[(401, "CA", "C", "0/1"), (450, "C", "G", "0/1")],
+    );
+    // B places the deletion at the right end of the A run, outside --region. Its exact match
+    // at 450 and its B-only SNP at 500 are outside --region too and must not be counted.
+    write_gt_vcf(
+        &dir.path().join("b.vcf"),
+        &[(406, "AA", "A", "0/1"), (450, "C", "G", "0/1"), (500, "T", "A", "0/1")],
+    );
+    run_snpindel(dir.path(), "reg", &["--region", "chr1:395-403"])
+        .success()
+        .stdout(predicate::str::contains("| ALL | 1 | 1 | 0 | 0 | 1.0000 | 1.0000 | 1.0000 |"));
+    let (_, rows) = parse_tsv(&dir.path().join("reg.variants.tsv"));
+    let got: Vec<(&str, &str, &str)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r["pos"].as_str(),
+                r["category"].as_str(),
+                r["dist_to_region_bound"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(got, vec![("401", "hap_match", "1"), ("406", "hap_match", ".")]);
+}
+
+#[test]
+fn test_multiallelic_records_are_rejected() {
+    let dir = tempdir().unwrap();
+    write_fasta_with_patches(&dir.path().join("ref.fa"), &[("chr1", 600, &[(301, "C")])]);
+    write_gt_vcf(&dir.path().join("a.vcf"), &[(301, "C", "A,T", "1/2")]);
+    write_gt_vcf(&dir.path().join("b.vcf"), &[(301, "C", "A", "0/1")]);
+    run_snpindel(dir.path(), "multi", &[])
+        .failure()
+        .stderr(predicate::str::contains("Multiallelic record"))
+        .stderr(predicate::str::contains("chr1:301 (ALT=A,T)"))
+        .stderr(predicate::str::contains("--normalize"));
+
+    // Spanning-deletion `*` and gVCF `<NON_REF>` placeholder ALTs are not real alleles.
+    write_gt_vcf(
+        &dir.path().join("a.vcf"),
+        &[(301, "C", "A,*", "1/2"), (310, "C", "T,<NON_REF>", "0/1")],
+    );
+    write_gt_vcf(&dir.path().join("b.vcf"), &[(301, "C", "A", "0/1")]);
+    write_fasta_with_patches(
+        &dir.path().join("ref.fa"),
+        &[("chr1", 600, &[(301, "C"), (310, "C")])],
+    );
+    run_snpindel(dir.path(), "placeholder", &[]).success();
 }

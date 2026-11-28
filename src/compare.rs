@@ -98,6 +98,13 @@ impl SidePair {
     }
 }
 
+impl std::ops::AddAssign for SidePair {
+    fn add_assign(&mut self, rhs: Self) {
+        self.a += rhs.a;
+        self.b += rhs.b;
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ContingencyCounts {
     /// Genotype-level true positives: exact `shared_pass` + `hap_match`.
@@ -388,18 +395,13 @@ impl ComparisonResult {
 
         let mut all = ContingencyCounts::default();
         for c in &by_type {
-            all.tp.a += c.tp.a;
-            all.tp.b += c.tp.b;
-            all.gt_mismatch.a += c.gt_mismatch.a;
-            all.gt_mismatch.b += c.gt_mismatch.b;
+            all.tp += c.tp;
+            all.gt_mismatch += c.gt_mismatch;
             all.a_only_pass += c.a_only_pass;
             all.b_only_pass += c.b_only_pass;
-            all.a_pass_b_filt.a += c.a_pass_b_filt.a;
-            all.a_pass_b_filt.b += c.a_pass_b_filt.b;
-            all.a_filt_b_pass.a += c.a_filt_b_pass.a;
-            all.a_filt_b_pass.b += c.a_filt_b_pass.b;
-            all.shared_filt.a += c.shared_filt.a;
-            all.shared_filt.b += c.shared_filt.b;
+            all.a_pass_b_filt += c.a_pass_b_filt;
+            all.a_filt_b_pass += c.a_filt_b_pass;
+            all.shared_filt += c.shared_filt;
             all.a_only_filt += c.a_only_filt;
             all.b_only_filt += c.b_only_filt;
         }
@@ -543,16 +545,16 @@ pub fn compare_contig(
         let opt_b = b_map.get(key);
 
         let category = match (opt_a, opt_b) {
-            (Some(a), Some(b)) => match (a.is_pass, b.is_pass) {
+            (Some(a), Some(b)) => match (a.is_pass(), b.is_pass()) {
                 (true, true) if a.gt == b.gt => Category::SharedPass,
                 (true, true) => Category::GtMismatch,
                 (true, false) => Category::APassBFilt,
                 (false, true) => Category::AFiltBPass,
                 (false, false) => Category::SharedFilt,
             },
-            (Some(a), None) if a.is_pass => Category::AOnlyPass,
+            (Some(a), None) if a.is_pass() => Category::AOnlyPass,
             (Some(_), None) => Category::AOnlyFilt,
-            (None, Some(b)) if b.is_pass => Category::BOnlyPass,
+            (None, Some(b)) if b.is_pass() => Category::BOnlyPass,
             (None, Some(_)) => Category::BOnlyFilt,
             (None, None) => unreachable!(),
         };
@@ -808,9 +810,9 @@ fn event_groups(
                     })
                 }
             });
-            let any_pass = keys.iter().any(|k| map[k].is_pass);
+            let any_pass = keys.iter().any(|k| map[k].is_pass());
             let (pool, dropped): (Vec<_>, Vec<_>) =
-                keys.into_iter().partition(|k| map[k].is_pass == any_pass);
+                keys.into_iter().partition(|k| map[k].is_pass() == any_pass);
             let upgrade = !blocked
                 && pool.len() == 2
                 && pool.iter().all(|k| map[k].gt == GenotypeClass::Het);

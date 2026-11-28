@@ -137,7 +137,6 @@ impl fmt::Display for GenotypeClass {
 #[derive(Debug, Clone)]
 pub struct VariantRecord {
     pub key: VariantKey,
-    pub is_pass: bool,
     pub filter: Arc<str>,
     pub gt: GenotypeClass,
     pub dp: Option<i32>,
@@ -145,6 +144,10 @@ pub struct VariantRecord {
 }
 
 impl VariantRecord {
+    pub fn is_pass(&self) -> bool {
+        self.filter.as_ref() == "PASS"
+    }
+
     /// Compact representation used in the `overlapping_other` TSV column.
     pub fn format_overlap_summary(&self) -> String {
         let gt_str = if self.gt == GenotypeClass::SiteOnly {
