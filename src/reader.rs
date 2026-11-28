@@ -53,6 +53,8 @@ pub struct VcfSource {
     finished_contigs: HashSet<String>,
     pub stats: ReadStats,
     eof: bool,
+    /// Input path, for error messages.
+    label: String,
 }
 
 struct NormChild {
@@ -95,6 +97,7 @@ impl VcfSource {
             finished_contigs: HashSet::new(),
             stats: ReadStats::default(),
             eof: false,
+            label: path.display().to_string(),
         })
     }
 
@@ -277,8 +280,8 @@ impl VcfSource {
             )
             .into_owned();
 
-            let decomposed = self.decompose_record(&record, sample_idx)?;
-            if decomposed.is_empty() {
+            let parsed = self.parse_record(&record, &chrom, sample_idx)?;
+            if parsed.is_empty() {
                 continue;
             }
 
@@ -290,12 +293,12 @@ impl VcfSource {
                         );
                     }
                     current_chrom = Some(chrom);
-                    for var in decomposed {
+                    for var in parsed {
                         insert_dedup(&mut contig_map, var, &mut self.stats.duplicates);
                     }
                 }
                 Some(cur) if cur == &chrom => {
-                    for var in decomposed {
+                    for var in parsed {
                         insert_dedup(&mut contig_map, var, &mut self.stats.duplicates);
                     }
                 }
@@ -305,7 +308,7 @@ impl VcfSource {
                             "Input VCF/BCF is not grouped by contig: contig '{chrom}' appeared again after another contig (sort inputs first)"
                         );
                     }
-                    self.pending = Some((chrom, decomposed));
+                    self.pending = Some((chrom, parsed));
                     let finished = current_chrom.take().unwrap();
                     self.finished_contigs.insert(finished.clone());
                     return Ok(Some((finished, contig_map)));
@@ -314,9 +317,14 @@ impl VcfSource {
         }
     }
 
-    fn decompose_record(
+    /// Parse one biallelic record (spanning-deletion `*` and gVCF `<NON_REF>` / `<*>`
+    /// placeholder ALTs are ignored). Errors on a record with more than one real ALT allele:
+    /// splitting a `1/2` call into two independent hets loses the fact that the alleles are on
+    /// different haplotypes, which makes genotype and haplotype matching unreliable.
+    fn parse_record(
         &mut self,
         record: &bcf::Record,
+        chrom: &str,
         sample_idx: Option<usize>,
     ) -> Result<Vec<VariantRecord>> {
         let alleles = record.alleles();
@@ -328,6 +336,20 @@ impl VcfSource {
             return Ok(Vec::new());
         }
         let pos = pos as u64;
+        let real_alts = alleles.iter().skip(1).filter(|a| !is_placeholder_alt(a)).count();
+        if real_alts > 1 {
+            let alts: Vec<String> = alleles[1..]
+                .iter()
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect();
+            bail!(
+                "Multiallelic record in {} at {chrom}:{} (ALT={}): split multiallelics first with \
+                 `--normalize` or `bcftools norm -m -any`",
+                self.label,
+                pos + 1,
+                alts.join(",")
+            );
+        }
         let ref_allele = alleles[0];
 
         // FILTER: empty (.) or PASS-only is treated as PASS.
@@ -374,7 +396,7 @@ impl VcfSource {
         let mut out = Vec::new();
         for (alt_i, alt_bytes) in alleles.iter().enumerate().skip(1) {
             // Skip spanning deletions and gVCF <NON_REF> / <*> placeholders.
-            if *alt_bytes == b"*" || *alt_bytes == b"<NON_REF>" || *alt_bytes == b"<*>" {
+            if is_placeholder_alt(alt_bytes) {
                 continue;
             }
 
@@ -762,4 +784,9 @@ fn extract_info_int(record: &bcf::Record, tag: &[u8]) -> Option<i32> {
         return Some(v);
     }
     None
+}
+
+/// Spanning-deletion `*` and gVCF `<NON_REF>` / `<*>` ALTs, which are not real alleles here.
+fn is_placeholder_alt(alt: &[u8]) -> bool {
+    matches!(alt, b"*" | b"<NON_REF>" | b"<*>")
 }

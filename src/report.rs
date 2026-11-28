@@ -82,7 +82,7 @@ pub fn format_summary_md(result: &ComparisonResult, meta: &ReportMetadata<'_>) -
     } else {
         let _ = writeln!(
             s,
-            "- **Normalization:** internal multiallelic decomposition + parsimonious trimming"
+            "- **Normalization:** biallelic records (multiallelics rejected) + parsimonious trimming"
         );
     }
     let _ = writeln!(
@@ -568,14 +568,14 @@ pub fn write_variants_tsv(
             v.key.alt_allele,
             v.key.detailed_type(),
             v.category.as_str(),
-            v.a_filter.as_deref().unwrap_or("."),
-            v.b_filter.as_deref().unwrap_or("."),
-            opt_to_string(v.a_gt.as_ref()),
-            opt_to_string(v.b_gt.as_ref()),
-            opt_to_string(v.a_dp),
-            opt_to_string(v.a_gq),
-            opt_to_string(v.b_dp),
-            opt_to_string(v.b_gq),
+            v.a.as_ref().map_or(".", |s| s.filter.as_ref()),
+            v.b.as_ref().map_or(".", |s| s.filter.as_ref()),
+            opt_to_string(v.a.as_ref().map(|s| &s.gt)),
+            opt_to_string(v.b.as_ref().map(|s| &s.gt)),
+            opt_to_string(v.a.as_ref().and_then(|s| s.dp)),
+            opt_to_string(v.a.as_ref().and_then(|s| s.gq)),
+            opt_to_string(v.b.as_ref().and_then(|s| s.dp)),
+            opt_to_string(v.b.as_ref().and_then(|s| s.gq)),
             ov,
             opt_to_string(v.dist_to_homopolymer),
         )?;

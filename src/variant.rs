@@ -106,7 +106,7 @@ pub fn classify_variant(ref_allele: &str, alt_allele: &str) -> VarType {
 pub enum GenotypeClass {
     /// Site-only VCF (no sample column).
     SiteOnly,
-    /// Diploid heterozygous (`0/1`, `0|1`, `1|0`, or `1/2` decomposed for either allele).
+    /// Diploid heterozygous (`0/1`, `0|1`, `1|0`; multiallelic records are rejected on read).
     Het,
     /// Diploid homozygous alternate (`1/1`, `1|1`).
     HomAlt,
