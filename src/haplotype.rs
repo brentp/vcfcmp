@@ -25,6 +25,11 @@ const MAX_SIDE_VARIANTS: usize = 2_000;
 /// Maximum number of distinct search states kept after any single step of the joint search.
 pub const MAX_STATES_PER_STEP: usize = 50_000;
 
+/// Maximum reference span (bp) of a cluster after widening for overlapping context variants/groups.
+/// Guards against pathological chains of overlapping large deletions or groups; safely above
+/// `2 * MAX_SLIDE_BP` so long-STR indels are unaffected.
+const MAX_CLUSTER_WINDOW_BP: u64 = 100_000;
+
 /// How genotypes are used when matching haplotypes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchMode {
@@ -109,20 +114,32 @@ pub struct HaplotypeSummary {
     pub unevaluated_b_variants: usize,
 }
 
+/// An atomic group of variants matched by an earlier reconciliation pass: A's variants and B's
+/// variants only produce equal haplotypes when pulled into a cluster together as a unit.
+#[derive(Debug, Clone, Default)]
+pub struct HapContextGroup {
+    pub a: Vec<HapVariant>,
+    pub b: Vec<HapVariant>,
+}
+
 /// Variants already on A's and B's haplotypes that are not themselves candidates for matching:
-/// exact matches, and variants matched by an earlier pass. Without them a cluster would be
-/// evaluated as if those positions were reference, which can both invent matches (an indel
-/// placed on either side of a shared SNP in a repeat) and miss them (indels equivalent only once
-/// a shared SNP extends the repeat).
+/// exact matches (`a`/`b`, paired via `shared_id`), and atomic groups matched by an earlier pass
+/// (`groups`). Without them a cluster would be evaluated as if those positions were reference,
+/// which can both invent matches (an indel placed on either side of a shared SNP in a repeat) and
+/// miss them (indels equivalent only once a shared SNP extends the repeat).
 ///
 /// A context variant is applied whenever its edit fits the haplotype; it is skipped only when it
 /// physically overlaps an edit already applied there. An `a` and a `b` entry with the same
-/// `shared_id` are one locus present in both VCFs, applied to both sides or to neither. Context
-/// variants never appear in a [`HaplotypeMatch`] and do not count toward the match objective.
+/// `shared_id` are one locus present in both VCFs, applied to both sides or to neither. Each
+/// [`HapContextGroup`] is pulled into a cluster's window as a unit and included only if its sides
+/// agree under the cluster's ploidy and paired context; within the search its members are applied
+/// individually like other unpaired context. Context variants never appear in a [`HaplotypeMatch`]
+/// and do not count toward the match objective.
 #[derive(Debug, Clone, Default)]
 pub struct HapContext {
     pub a: Vec<HapVariant>,
     pub b: Vec<HapVariant>,
+    pub groups: Vec<HapContextGroup>,
 }
 
 /// Reconcile discordant variants on a single contig given its full uppercased reference
@@ -162,18 +179,6 @@ pub fn reconcile_contig(
     for (cluster_a, cluster_b, (win_start, win_end)) in
         build_clusters(a_vars, &a_spans, b_vars, &b_spans)
     {
-        let (ctx_a, ctx_b) = ctx_index.overlapping(context, win_start, win_end);
-        // Widen the window to cover every context variant it touches.
-        let ref_start = ctx_a
-            .iter()
-            .chain(&ctx_b)
-            .map(|v| v.key.span().0)
-            .fold(win_start, u64::min);
-        let ref_end = ctx_a
-            .iter()
-            .chain(&ctx_b)
-            .map(|v| v.key.span().1)
-            .fold(win_end, u64::max);
         summary.clusters_evaluated += 1;
         let skip = |summary: &mut HaplotypeSummary| {
             summary.unevaluated_a_variants += cluster_a.len();
@@ -184,12 +189,19 @@ pub fn reconcile_contig(
             skip(summary);
             continue;
         }
+        let Some((ref_start, ref_end)) = ctx_index.widen(win_start, win_end, MAX_CLUSTER_WINDOW_BP)
+        else {
+            summary.clusters_skipped_too_large += 1;
+            skip(summary);
+            continue;
+        };
 
         if ref_start >= ref_end || ref_end > seq_len {
             summary.clusters_skipped_out_of_bounds += 1;
             skip(summary);
             continue;
         }
+        let (ctx_a, ctx_b, ctx_groups) = ctx_index.overlapping(context, ref_start, ref_end);
         let ref_seq = &seq[ref_start as usize..ref_end as usize];
 
         match reconcile_cluster_outcome(
@@ -197,6 +209,7 @@ pub fn reconcile_contig(
             &cluster_b,
             &ctx_a,
             &ctx_b,
+            &ctx_groups,
             ref_start,
             ref_seq,
             mode,
@@ -231,6 +244,7 @@ fn reconcile_cluster_outcome(
     b_vars: &[HapVariant],
     ctx_a: &[HapVariant],
     ctx_b: &[HapVariant],
+    ctx_groups: &[HapContextGroup],
     ref_start: u64,
     ref_seq: &[u8],
     mode: MatchMode,
@@ -264,8 +278,29 @@ fn reconcile_cluster_outcome(
             if diploid { 2 } else { 1 }
         }
     };
-    prep_a.extend(prepare_context(ctx_a, ref_start, ref_seq, mode));
-    prep_b.extend(prepare_context(ctx_b, ref_start, ref_seq, mode));
+    let mut ctx_prep_a = prepare_context(ctx_a, ref_start, ref_seq, mode);
+    let mut ctx_prep_b = prepare_context(ctx_b, ref_start, ref_seq, mode);
+    // Only include a prior-pass group when its A and B sides agree under this cluster's ploidy
+    // and paired context (e.g. a diploid-only trans match from Pass 1 cannot be squashed onto
+    // ploidy 1 without diverging and killing every candidate path in Passes 2-5).
+    for g in ctx_groups {
+        let (na, nb) = (ctx_prep_a.len(), ctx_prep_b.len());
+        ctx_prep_a.extend(prepare_context(&g.a, ref_start, ref_seq, mode));
+        ctx_prep_b.extend(prepare_context(&g.b, ref_start, ref_seq, mode));
+        let check = JointSearch {
+            prep_a: &ctx_prep_a,
+            prep_b: &ctx_prep_b,
+            ploidy,
+            ref_start,
+            ref_seq,
+        };
+        if !check.has_synced_path(&build_items(&ctx_prep_a, &ctx_prep_b), max_states_per_step) {
+            ctx_prep_a.truncate(na);
+            ctx_prep_b.truncate(nb);
+        }
+    }
+    prep_a.extend(ctx_prep_a);
+    prep_b.extend(ctx_prep_b);
 
     let items = build_items(&prep_a, &prep_b);
     let search = JointSearch {
@@ -357,39 +392,82 @@ fn prepare_one(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CtxEntry {
+    A(usize),
+    B(usize),
+    Group(usize),
+}
+
 /// Interval index over [`HapContext`] spans for per-cluster lookups.
 struct ContextIndex {
-    lapper: Lapper<u64, (bool, usize)>,
+    lapper: Lapper<u64, CtxEntry>,
 }
 
 impl ContextIndex {
     fn build(ctx: &HapContext) -> Self {
-        let ivs = [(true, &ctx.a), (false, &ctx.b)]
-            .into_iter()
-            .flat_map(|(side_a, vars)| {
-                vars.iter().enumerate().map(move |(i, v)| {
-                    let (start, stop) = v.key.span();
-                    Interval { start, stop, val: (side_a, i) }
-                })
-            })
-            .collect();
+        let mut ivs: Vec<Interval<u64, CtxEntry>> =
+            Vec::with_capacity(ctx.a.len() + ctx.b.len() + ctx.groups.len());
+        for (i, v) in ctx.a.iter().enumerate() {
+            let (start, stop) = v.key.span();
+            ivs.push(Interval { start, stop, val: CtxEntry::A(i) });
+        }
+        for (i, v) in ctx.b.iter().enumerate() {
+            let (start, stop) = v.key.span();
+            ivs.push(Interval { start, stop, val: CtxEntry::B(i) });
+        }
+        for (gi, g) in ctx.groups.iter().enumerate() {
+            let (start, stop) = g
+                .a
+                .iter()
+                .chain(&g.b)
+                .map(|v| v.key.span())
+                .fold((u64::MAX, 0), |(lo, hi), (s, e)| (lo.min(s), hi.max(e)));
+            if start < stop {
+                ivs.push(Interval { start, stop, val: CtxEntry::Group(gi) });
+            }
+        }
         Self { lapper: Lapper::new(ivs) }
     }
 
-    /// Context variants (A, B) whose span overlaps `[start, end)`, in input order.
-    fn overlapping(&self, ctx: &HapContext, start: u64, end: u64) -> (Vec<HapVariant>, Vec<HapVariant>) {
-        let mut hits: Vec<(bool, usize)> = self.lapper.find(start, end).map(|iv| iv.val).collect();
+    /// Widen `[start, end)` until no overlapping indexed entry extends it; `None` if the span
+    /// exceeds `max_len`.
+    fn widen(&self, mut start: u64, mut end: u64, max_len: u64) -> Option<(u64, u64)> {
+        loop {
+            if end.saturating_sub(start) > max_len {
+                return None;
+            }
+            let next = self
+                .lapper
+                .find(start, end)
+                .fold((start, end), |(lo, hi), iv| (lo.min(iv.start), hi.max(iv.stop)));
+            if next == (start, end) {
+                return Some(next);
+            }
+            (start, end) = next;
+        }
+    }
+
+    /// Context variants (A, B) and atomic groups whose span overlaps `[start, end)`, in input order.
+    fn overlapping(
+        &self,
+        ctx: &HapContext,
+        start: u64,
+        end: u64,
+    ) -> (Vec<HapVariant>, Vec<HapVariant>, Vec<HapContextGroup>) {
+        let mut hits: Vec<CtxEntry> = self.lapper.find(start, end).map(|iv| iv.val).collect();
         hits.sort_unstable();
         let mut a = Vec::new();
         let mut b = Vec::new();
-        for (side_a, i) in hits {
-            if side_a {
-                a.push(ctx.a[i].clone());
-            } else {
-                b.push(ctx.b[i].clone());
+        let mut groups = Vec::new();
+        for entry in hits {
+            match entry {
+                CtxEntry::A(i) => a.push(ctx.a[i].clone()),
+                CtxEntry::B(i) => b.push(ctx.b[i].clone()),
+                CtxEntry::Group(gi) => groups.push(ctx.groups[gi].clone()),
             }
         }
-        (a, b)
+        (a, b, groups)
     }
 }
 
@@ -704,11 +782,11 @@ impl JointSearch<'_> {
             || (synced(&k.res[0][1]) && synced(&k.res[1][0]))
     }
 
-    fn run(
+    fn run_layers(
         &self,
         items: &[Item],
         max_states: usize,
-    ) -> std::result::Result<Option<MatchedIds>, TooManyStates> {
+    ) -> std::result::Result<Vec<(StateKey, StateVal)>, TooManyStates> {
         let mut layer: Vec<(StateKey, StateVal)> = vec![(
             self.initial(),
             StateVal {
@@ -820,16 +898,33 @@ impl JointSearch<'_> {
             layer = next;
         }
 
+        Ok(layer)
+    }
+
+    fn final_synced(
+        &self,
+        layer: Vec<(StateKey, StateVal)>,
+    ) -> impl Iterator<Item = StateVal> + '_ {
         let ref_end = self.ref_start + self.ref_seq.len() as u64;
+        layer.into_iter().filter_map(move |(mut key, val)| {
+            (self.extend_to(&mut key, ref_end) && self.is_final_synced(&key)).then_some(val)
+        })
+    }
+
+    fn has_synced_path(&self, items: &[Item], max_states: usize) -> bool {
+        self.run_layers(items, max_states)
+            .is_ok_and(|layer| self.final_synced(layer).next().is_some())
+    }
+
+    fn run(
+        &self,
+        items: &[Item],
+        max_states: usize,
+    ) -> std::result::Result<Option<MatchedIds>, TooManyStates> {
+        let layer = self.run_layers(items, max_states)?;
         let mut best: Option<StateVal> = None;
-        for (mut key, val) in layer {
-            if val.na == 0 || val.nb == 0 {
-                continue;
-            }
-            if !self.extend_to(&mut key, ref_end) || !self.is_final_synced(&key) {
-                continue;
-            }
-            if best.as_ref().is_none_or(|b| val.better_than(b)) {
+        for val in self.final_synced(layer) {
+            if val.na > 0 && val.nb > 0 && best.as_ref().is_none_or(|b| val.better_than(b)) {
                 best = Some(val);
             }
         }
@@ -1074,6 +1169,7 @@ mod tests {
             b_vars,
             &[],
             &[],
+            &[],
             ref_start,
             ref_seq,
             mode,
@@ -1306,6 +1402,7 @@ mod tests {
         let shared_snp = |gt: GenotypeClass| HapContext {
             a: vec![hv_shared(100, 0, 12, "A", "T", gt.clone())],
             b: vec![hv_shared(200, 0, 12, "A", "T", gt)],
+            groups: vec![],
         };
         let a = vec![hv(0, 10, "CA", "C", GenotypeClass::Het)];
         let b = vec![hv(1, 13, "AA", "A", GenotypeClass::Het)];
@@ -1326,6 +1423,7 @@ mod tests {
         let ctx = HapContext {
             a: vec![hv(100, 11, "A", "G", GenotypeClass::Het)],
             b: vec![],
+            groups: vec![],
         };
         assert_eq!(run(&ctx, MatchMode::Allele).len(), 1);
     }
@@ -1505,5 +1603,80 @@ mod tests {
             alt_allele: "G".to_string(),
         };
         assert_eq!(canonical_edit(&seq, &bad_ref), None);
+    }
+
+    #[test]
+    fn test_context_groups_are_atomic_and_ploidy_checked() {
+        // 1) Atomic group pull-in: 0-based 10..19 = CCCAAAAAA, 19 = G.
+        //    Group matches 12:CA>C (A) <-> 17:AA>A (B). Candidates at [11, 13) only touch
+        //    12:CA>C, so both members must be pulled in together rather than only A's half.
+        let seq1 = load_chr1(&format!("{}CCCAAAAAAG{}", "ACGT".repeat(2) + "AC", "TC".repeat(10)));
+        let ctx1 = HapContext {
+            a: vec![],
+            b: vec![],
+            groups: vec![HapContextGroup {
+                a: vec![hv(100, 12, "CA", "C", GenotypeClass::Het)],
+                b: vec![hv(200, 17, "AA", "A", GenotypeClass::Het)],
+            }],
+        };
+        let a1 = vec![
+            hv(0, 11, "C", "T", GenotypeClass::Het),
+            hv(1, 12, "C", "T", GenotypeClass::Het),
+        ];
+        let b1 = vec![hv(10, 11, "CC", "TT", GenotypeClass::HomAlt)];
+        let mut s1 = HaplotypeSummary::default();
+        let m1 = reconcile_contig("chr1", Some(&seq1), &a1, &b1, &ctx1, MatchMode::Allele, &mut s1);
+        assert_eq!(m1.len(), 1);
+        assert_eq!((m1[0].a_ids.clone(), m1[0].b_ids.clone()), (vec![0, 1], vec![10]));
+
+        // 2) Diploid-only prior-pass group (compound het) sits inside a MatchMode::Allele cluster
+        //    window: it cannot be squashed onto ploidy 1 without diverging, so it must be omitted
+        //    rather than killing an unrelated allele-level match in the same window.
+        let seq2 = load_chr1(&"ACGT".repeat(15));
+        let ctx2 = HapContext {
+            a: vec![],
+            b: vec![],
+            groups: vec![HapContextGroup {
+                a: vec![
+                    hv(100, 20, "A", "G", GenotypeClass::HomAlt),
+                    hv(101, 21, "C", "T", GenotypeClass::Het),
+                ],
+                b: vec![
+                    hv(200, 20, "A", "G", GenotypeClass::Het),
+                    hv(201, 20, "AC", "GT", GenotypeClass::Het),
+                ],
+            }],
+        };
+        let a2 = vec![
+            hv(0, 12, "A", "G", GenotypeClass::Het),
+            hv(1, 13, "C", "T", GenotypeClass::Het),
+            hv(2, 32, "A", "C", GenotypeClass::Het), // chains window across pos 20..22
+        ];
+        let b2 = vec![hv(10, 12, "AC", "GT", GenotypeClass::HomAlt)];
+        let mut s2 = HaplotypeSummary::default();
+        let m2 = reconcile_contig("chr1", Some(&seq2), &a2, &b2, &ctx2, MatchMode::Allele, &mut s2);
+        assert_eq!(m2.len(), 1);
+        assert_eq!((m2[0].a_ids.clone(), m2[0].b_ids.clone()), (vec![0, 1], vec![10]));
+
+        // 3) Fixpoint window widening: candidates at [10, 12) touch group [11, 15) (11:CA>C vs
+        //    13:GA>G), which only agrees once paired context 13:G>A is also pulled in.
+        let seq3 = load_chr1(&format!("{}CCAGA{}", "ACGT".repeat(2) + "AC", "TC".repeat(10)));
+        let ctx3 = HapContext {
+            a: vec![hv_shared(100, 0, 13, "G", "A", GenotypeClass::HomAlt)],
+            b: vec![hv_shared(200, 0, 13, "G", "A", GenotypeClass::HomAlt)],
+            groups: vec![HapContextGroup {
+                a: vec![hv(101, 11, "CA", "C", GenotypeClass::HomAlt)],
+                b: vec![hv(201, 13, "GA", "G", GenotypeClass::HomAlt)],
+            }],
+        };
+        let a3 = vec![
+            hv(0, 10, "C", "T", GenotypeClass::Het),
+            hv(1, 11, "C", "T", GenotypeClass::Het),
+        ];
+        let b3 = vec![hv(10, 10, "CC", "TT", GenotypeClass::HomAlt)];
+        let mut s3 = HaplotypeSummary::default();
+        let m3 = reconcile_contig("chr1", Some(&seq3), &a3, &b3, &ctx3, MatchMode::Allele, &mut s3);
+        assert_eq!(m3.len(), 1);
+        assert_eq!((m3[0].a_ids.clone(), m3[0].b_ids.clone()), (vec![0, 1], vec![10]));
     }
 }

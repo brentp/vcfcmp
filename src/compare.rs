@@ -1,13 +1,13 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::Result;
 use rust_lapper::{Interval, Lapper};
 
 use crate::haplotype::{
-    HAP_WINDOW_BP, HapContext, HapVariant, HaplotypeSummary, MatchMode, canonical_edit,
-    flex_span, is_pure_indel, reconcile_contig,
+    HAP_WINDOW_BP, HapContext, HapContextGroup, HapVariant, HaplotypeSummary, MatchMode,
+    canonical_edit, flex_span, is_pure_indel, reconcile_contig,
 };
 use crate::homopolymer::annotate_homopolymer_distance;
 use crate::reference::Reference;
@@ -999,21 +999,9 @@ const FILTERED_PASS_CTX: &[Category] = &[
     Category::SharedFilt,
 ];
 
-/// True for rows matched by a haplotype reconciliation pass.
-fn is_hap_matched(cat: Category) -> bool {
-    matches!(
-        cat,
-        Category::HapMatch
-            | Category::HapGtMismatch
-            | Category::HapAPassBFilt
-            | Category::HapAFiltBPass
-            | Category::HapSharedFilt
-    )
-}
-
 /// Haplotype context for one pass (see [`HapContext`]): loci called identically in both VCFs
-/// (exact `shared_pass` matches and the pass's `ctx_pair_cats` rows), and on each side the
-/// variants already matched by an earlier pass.
+/// (exact `shared_pass` matches and the pass's `ctx_pair_cats` rows), and the variant groups
+/// already matched by an earlier pass.
 fn pass_context(
     pass: &Pass,
     rows: &[ContigRow],
@@ -1032,23 +1020,25 @@ fn pass_context(
         let gt = &a_map[key].gt;
         pair(key, gt, gt);
     }
-    for cr in rows.iter().filter(|cr| !cr.removed) {
+    let mut groups: BTreeMap<usize, HapContextGroup> = BTreeMap::new();
+    for cr in rows {
         let r = &cr.row;
         if let (Some(a), Some(b)) = (&r.a, &r.b)
             && pass.ctx_pair_cats.contains(&r.category)
         {
             pair(&r.key, &a.gt, &b.gt);
         }
-    }
-    for cr in rows.iter().filter(|cr| !cr.removed && is_hap_matched(cr.row.category)) {
-        let r = &cr.row;
-        if let Some(a) = &r.a {
-            ctx.a.push(context_hv(None, &r.key, &a.gt));
+        if let Some(gid) = cr.group {
+            let g = groups.entry(gid).or_default();
+            if let Some(a) = &r.a {
+                g.a.push(context_hv(None, &r.key, &a.gt));
+            }
+            if let Some(b) = &r.b {
+                g.b.push(context_hv(None, &r.key, &b.gt));
+            }
         }
-        if let Some(b) = &r.b {
-            ctx.b.push(context_hv(None, &r.key, &b.gt));
-        }
     }
+    ctx.groups = groups.into_values().collect();
     ctx
 }
 
@@ -1161,144 +1151,189 @@ fn allele_matches(
     reconcile_contig(chrom, Some(seq), a, b, context, MatchMode::Allele, &mut scratch)
 }
 
-/// Mark rows in `unmatched` as removed when they produce the exact same alternate allele(s) as
-/// any subset of `reference` (in `MatchMode::Allele`).
-fn dedup_against_set(
-    chrom: &str,
-    seq: &[u8],
-    rows: &mut [ContigRow],
-    unmatched: &[usize],
-    side_idx: &IntervalIndex<'_>,
-    reference: &HashSet<VariantKey>,
-) {
-    if unmatched.is_empty() || reference.is_empty() {
-        return;
-    }
-
-    let mut nearby: HashSet<&VariantKey> = HashSet::new();
-    for &i in unmatched {
-        if rows[i].removed {
-            continue;
-        }
-        let (fs, fe) = flex_span(seq, &rows[i].row.key);
-        for iv in side_idx
-            .lapper
-            .find(fs.saturating_sub(HAP_WINDOW_BP), fe.saturating_add(HAP_WINDOW_BP))
-        {
-            let key = &side_idx.records[iv.val].key;
-            if reference.contains(key) {
-                nearby.insert(key);
-            }
-        }
-    }
-    if nearby.is_empty() {
-        return;
-    }
-
-    let mut sorted_nearby: Vec<&VariantKey> = nearby.into_iter().collect();
-    sorted_nearby.sort_unstable();
-    let ref_vars: Vec<HapVariant> = sorted_nearby
-        .into_iter()
-        .enumerate()
-        .map(|(id, key)| allele_hv(id, key))
-        .collect();
-
-    // Haplotype check (e.g. shifted indel, MNV vs SNPs, complex indel vs SNP+indel). Same-event
-    // indels within one VCF were already merged in phase 0. When other reference variants are
-    // present nearby, confirm the match with them applied as context on both sides so repeat-
-    // breaking variants (e.g. a SNP inside a repeat) are respected.
-    loop {
-        let u_vars: Vec<HapVariant> = unmatched
-            .iter()
-            .filter(|&&i| !rows[i].removed)
-            .map(|&i| allele_hv(i, &rows[i].row.key))
-            .collect();
-        if u_vars.is_empty() {
-            break;
-        }
-        let mut progressed = false;
-        for m in allele_matches(chrom, seq, &ref_vars, &u_vars, &HapContext::default()) {
-            let (used, rest): (Vec<&HapVariant>, Vec<&HapVariant>) =
-                ref_vars.iter().partition(|v| m.a_ids.contains(&v.id));
-            let confirmed_b_ids: Vec<usize> = if rest.is_empty() {
-                m.b_ids
-            } else {
-                let used: Vec<HapVariant> = used.into_iter().cloned().collect();
-                let cand: Vec<HapVariant> = u_vars
-                    .iter()
-                    .filter(|v| m.b_ids.contains(&v.id))
-                    .cloned()
-                    .collect();
-                let mut rest_ctx = HapContext::default();
-                for v in rest {
-                    let shared = HapVariant { shared_id: Some(v.id), ..v.clone() };
-                    rest_ctx.a.push(shared.clone());
-                    rest_ctx.b.push(shared);
-                }
-                allele_matches(chrom, seq, &used, &cand, &rest_ctx)
-                    .into_iter()
-                    .flat_map(|vm| vm.b_ids)
-                    .collect()
-            };
-            for i in confirmed_b_ids {
-                if !rows[i].removed {
-                    rows[i].removed = true;
-                    progressed = true;
-                }
-            }
-        }
-        if !progressed {
-            break;
-        }
-    }
+fn row_hvs(rows: &[ContigRow], ids: impl IntoIterator<Item = usize>) -> Vec<HapVariant> {
+    ids.into_iter()
+        .map(|i| allele_hv(i, &rows[i].row.key))
+        .collect()
 }
 
-/// Collapse multi-variant self-duplicates among remaining unmatched rows (e.g. an unmatched MNV
-/// alongside its constituent SNPs). Same-event indels were already merged in phase 0.
-fn dedup_multi_variant_self(
-    chrom: &str,
-    seq: &[u8],
-    rows: &mut [ContigRow],
-    indices: &[usize],
-    side_idx: &IntervalIndex<'_>,
-) {
-    let mut active: Vec<usize> = indices.iter().copied().filter(|&i| !rows[i].removed).collect();
-    if active.len() < 3 {
-        return;
-    }
-    let key_to_idx: HashMap<VariantKey, usize> =
-        active.iter().map(|&i| (rows[i].row.key.clone(), i)).collect();
-    // Test longer/more composite variants first (e.g. drop MNV in favor of constituent SNPs).
-    active.sort_by(|&i, &j| {
-        let (ki, kj) = (&rows[i].row.key, &rows[j].row.key);
-        let li = ki.ref_allele.len().max(ki.alt_allele.len());
-        let lj = kj.ref_allele.len().max(kj.alt_allele.len());
-        lj.cmp(&li).then_with(|| ki.cmp(kj))
-    });
+/// Per-side post-reconciliation deduplication state for a single contig.
+struct SideDedup<'a> {
+    chrom: &'a str,
+    seq: &'a [u8],
+    side_idx: &'a IntervalIndex<'a>,
+    removed: HashSet<VariantKey>,
+}
 
-    for cand in active {
-        if rows[cand].removed {
-            continue;
+impl<'a> SideDedup<'a> {
+    fn new(chrom: &'a str, seq: &'a [u8], side_idx: &'a IntervalIndex<'a>) -> Self {
+        Self {
+            chrom,
+            seq,
+            side_idx,
+            removed: HashSet::new(),
         }
-        let (fs, fe) = flex_span(seq, &rows[cand].row.key);
-        let others: Vec<HapVariant> = side_idx
-            .lapper
-            .find(fs.saturating_sub(HAP_WINDOW_BP), fe.saturating_add(HAP_WINDOW_BP))
-            .filter_map(|iv| key_to_idx.get(&side_idx.records[iv.val].key).copied())
-            .filter(|&o| o != cand && !rows[o].removed)
-            .map(|o| allele_hv(o, &rows[o].row.key))
+    }
+
+    fn remove(&mut self, rows: &mut [ContigRow], i: usize) -> bool {
+        if rows[i].removed {
+            return false;
+        }
+        rows[i].removed = true;
+        self.removed.insert(rows[i].row.key.clone());
+        true
+    }
+
+    /// Confirm a candidate allele-level dedup match (`used` vs `cand`) against all other surviving
+    /// variants on this side in the local `flex_span` window (PASS-only when `pass_only` is set),
+    /// returning the confirmed `cand` ids.
+    fn confirm_local(
+        &self,
+        used: &[HapVariant],
+        cand: &[HapVariant],
+        pass_only: bool,
+    ) -> Vec<usize> {
+        let (lo, hi) = used
+            .iter()
+            .chain(cand)
+            .map(|v| flex_span(self.seq, &v.key))
+            .fold((u64::MAX, 0u64), |(lo, hi), (s, e)| (lo.min(s), hi.max(e)));
+        let mut ctx = HapContext::default();
+        for iv in self.side_idx.lapper.find(lo, hi) {
+            let rec = self.side_idx.records[iv.val];
+            if (pass_only && !rec.is_pass())
+                || self.removed.contains(&rec.key)
+                || used.iter().chain(cand).any(|v| v.key == rec.key)
+            {
+                continue;
+            }
+            let hv = HapVariant {
+                shared_id: Some(ctx.a.len()),
+                ..allele_hv(iv.val, &rec.key)
+            };
+            ctx.a.push(hv.clone());
+            ctx.b.push(hv);
+        }
+        if ctx.a.is_empty() {
+            cand.iter().map(|v| v.id).collect()
+        } else {
+            allele_matches(self.chrom, self.seq, used, cand, &ctx)
+                .into_iter()
+                .flat_map(|vm| vm.b_ids)
+                .collect()
+        }
+    }
+
+    /// Mark rows in `unmatched` as removed when they produce the exact same alternate allele(s) as
+    /// any subset of `reference` (in `MatchMode::Allele`).
+    fn against_set(
+        &mut self,
+        rows: &mut [ContigRow],
+        unmatched: &[usize],
+        reference: &HashSet<VariantKey>,
+        pass_only: bool,
+    ) {
+        if unmatched.is_empty() || reference.is_empty() {
+            return;
+        }
+
+        let mut nearby: HashSet<&VariantKey> = HashSet::new();
+        for &i in unmatched {
+            if rows[i].removed {
+                continue;
+            }
+            let (fs, fe) = flex_span(self.seq, &rows[i].row.key);
+            for iv in self
+                .side_idx
+                .lapper
+                .find(fs.saturating_sub(HAP_WINDOW_BP), fe.saturating_add(HAP_WINDOW_BP))
+            {
+                let key = &self.side_idx.records[iv.val].key;
+                if reference.contains(key) {
+                    nearby.insert(key);
+                }
+            }
+        }
+        if nearby.is_empty() {
+            return;
+        }
+
+        let mut sorted_nearby: Vec<&VariantKey> = nearby.into_iter().collect();
+        sorted_nearby.sort_unstable();
+        let ref_vars: Vec<HapVariant> = sorted_nearby
+            .into_iter()
+            .enumerate()
+            .map(|(id, key)| allele_hv(id, key))
             .collect();
-        if others.len() >= 2
-            && !allele_matches(
-                chrom,
-                seq,
-                &[allele_hv(cand, &rows[cand].row.key)],
-                &others,
-                &HapContext::default(),
-            )
-            .is_empty()
-        {
-            rows[cand].removed = true;
+
+        // Haplotype check (e.g. shifted indel, MNV vs SNPs, complex indel vs SNP+indel). Same-event
+        // indels within one VCF were already merged in phase 0. When other surviving variants on this
+        // side lie in the match's local window, confirm the match with them applied as context on
+        // both sides so repeat-breaking variants (e.g. a SNP inside a repeat, matched or unmatched)
+        // are respected.
+        loop {
+            let u_vars = row_hvs(rows, unmatched.iter().copied().filter(|&i| !rows[i].removed));
+            if u_vars.is_empty() {
+                break;
+            }
+            let mut progressed = false;
+            for m in allele_matches(self.chrom, self.seq, &ref_vars, &u_vars, &HapContext::default()) {
+                let used: Vec<HapVariant> = m.a_ids.iter().map(|&id| ref_vars[id].clone()).collect();
+                let cand = row_hvs(rows, m.b_ids);
+                for i in self.confirm_local(&used, &cand, pass_only) {
+                    progressed |= self.remove(rows, i);
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
+
+    /// Collapse multi-variant self-duplicates among remaining unmatched rows (e.g. an unmatched MNV
+    /// alongside its constituent SNPs). Same-event indels were already merged in phase 0.
+    fn multi_variant_self(&mut self, rows: &mut [ContigRow], indices: &[usize]) {
+        let mut active: Vec<usize> = indices.iter().copied().filter(|&i| !rows[i].removed).collect();
+        if active.len() < 3 {
+            return;
+        }
+        let key_to_idx: HashMap<VariantKey, usize> =
+            active.iter().map(|&i| (rows[i].row.key.clone(), i)).collect();
+        // Test longer/more composite variants first (e.g. drop MNV in favor of constituent SNPs).
+        active.sort_by(|&i, &j| {
+            let (ki, kj) = (&rows[i].row.key, &rows[j].row.key);
+            let li = ki.ref_allele.len().max(ki.alt_allele.len());
+            let lj = kj.ref_allele.len().max(kj.alt_allele.len());
+            lj.cmp(&li).then_with(|| ki.cmp(kj))
+        });
+
+        for cand in active {
+            if rows[cand].removed {
+                continue;
+            }
+            let (fs, fe) = flex_span(self.seq, &rows[cand].row.key);
+            let others = row_hvs(
+                rows,
+                self.side_idx
+                    .lapper
+                    .find(fs.saturating_sub(HAP_WINDOW_BP), fe.saturating_add(HAP_WINDOW_BP))
+                    .filter_map(|iv| key_to_idx.get(&self.side_idx.records[iv.val].key).copied())
+                    .filter(|&o| o != cand && !rows[o].removed),
+            );
+            if others.len() < 2 {
+                continue;
+            }
+            let cand_hv = [allele_hv(cand, &rows[cand].row.key)];
+            let matched =
+                allele_matches(self.chrom, self.seq, &cand_hv, &others, &HapContext::default())
+                    .into_iter()
+                    .any(|m| {
+                        let partner = row_hvs(rows, m.b_ids);
+                        !self.confirm_local(&cand_hv, &partner, true).is_empty()
+                    });
+            if matched {
+                self.remove(rows, cand);
+            }
         }
     }
 }
@@ -1324,6 +1359,7 @@ fn dedup_side_post_reconcile(
             .collect()
     };
 
+    let mut dedup = SideDedup::new(chrom, seq, side_idx);
     let only_pass = collect_cat(only_pass_cat, rows);
     if !only_pass.is_empty() {
         let mut matched_pass = shared_pass.clone();
@@ -1335,8 +1371,8 @@ fn dedup_side_post_reconcile(
                 matched_pass.insert(cr.row.key.clone());
             }
         }
-        dedup_against_set(chrom, seq, rows, &only_pass, side_idx, &matched_pass);
-        dedup_multi_variant_self(chrom, seq, rows, &only_pass, side_idx);
+        dedup.against_set(rows, &only_pass, &matched_pass, true);
+        dedup.multi_variant_self(rows, &only_pass);
     }
 
     let only_filt = collect_cat(only_filt_cat, rows);
@@ -1350,7 +1386,7 @@ fn dedup_side_post_reconcile(
                 kept.insert(cr.row.key.clone());
             }
         }
-        dedup_against_set(chrom, seq, rows, &only_filt, side_idx, &kept);
+        dedup.against_set(rows, &only_filt, &kept, false);
     }
 }
 

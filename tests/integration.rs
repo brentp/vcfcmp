@@ -1829,3 +1829,91 @@ fn test_multiallelic_records_are_rejected() {
     );
     run_snpindel(dir.path(), "placeholder", &[]).success();
 }
+
+#[test]
+fn test_prior_pass_context_and_phase3_unmatched_repeat_breaker() {
+    let dir = tempdir().unwrap();
+    // 1-based blocks (>60bp apart so clusters are independent):
+    // 101..109: CCAAAAAAG -> Pass 1 hap_match (102:CA>C vs 107:AA>A) partially touched by
+    //           Pass 2 hap_gt_mismatch (101:C>T + 102:C>T 0/1 vs 101:CC>TT 1/1).
+    // 201..230: ACGT...   -> Diploid-only Pass 1 compound-het hap_match at 213..214 spanned by a
+    //           Pass 2 cluster (201..225) containing a valid hap_gt_mismatch at 201..202.
+    // 401..406: CAAAAG    -> SharedPass 401:CA>C + unmatched A-only SNP 403:A>T + unmatched
+    //           404:AA>A; Phase 3 must NOT falsely deduplicate 404:AA>A across 403:A>T.
+    // 501..508: CAAAAAAG  -> Unmatched A-only 501:CAA>C, 501:CA>C, 504:A>T, 506:AA>A; Phase 3
+    //           self-dedup must NOT collapse 501:CAA>C into 501:CA>C + 506:AA>A across 504:A>T.
+    write_fasta_with_patches(
+        &dir.path().join("ref.fa"),
+        &[(
+            "chr1",
+            600,
+            &[(101, "CCAAAAAAG"), (401, "CAAAAG"), (501, "CAAAAAAG")],
+        )],
+    );
+    write_gt_vcf(
+        &dir.path().join("a.vcf"),
+        &[
+            // Block 1: Pass 2 MNV/SNPs touching left end of Pass 1 shifted indel
+            (101, "C", "T", "0/1"),
+            (102, "C", "T", "0/1"),
+            (102, "CA", "C", "0/1"),
+            // Block 2: Pass 2 cluster spanning a Pass 1 diploid-only compound het
+            (201, "A", "G", "0/1"),
+            (202, "C", "T", "0/1"),
+            (213, "A", "G", "1/1"),
+            (214, "C", "T", "0/1"),
+            (225, "A", "C", "0/1"),
+            // Block 3: Phase 3 dedup_against_set with unmatched repeat-breaking SNP
+            (401, "CA", "C", "0/1"),
+            (403, "A", "T", "1/1"),
+            (404, "AA", "A", "0/1"),
+            // Block 4: Phase 3 dedup_multi_variant_self with unmatched repeat-breaking SNP
+            (501, "CAA", "C", "0/1"),
+            (501, "CA", "C", "0/1"),
+            (504, "A", "T", "1/1"),
+            (506, "AA", "A", "0/1"),
+        ],
+    );
+    write_gt_vcf(
+        &dir.path().join("b.vcf"),
+        &[
+            // Block 1
+            (101, "CC", "TT", "1/1"),
+            (107, "AA", "A", "0/1"),
+            // Block 2
+            (201, "AC", "GT", "1/1"),
+            (213, "A", "G", "0/1"),
+            (213, "AC", "GT", "0/1"),
+            // Block 3
+            (401, "CA", "C", "0/1"),
+        ],
+    );
+
+    run_snpindel(dir.path(), "ctx_dedup", &[])
+        .success()
+        .stdout(predicate::str::contains("Deduplicated alternate representations").not());
+
+    assert_eq!(
+        categories(&dir.path().join("ctx_dedup.variants.tsv")),
+        owned(&[
+            ("101", "C", "T", "hap_gt_mismatch"),
+            ("101", "CC", "TT", "hap_gt_mismatch"),
+            ("102", "C", "T", "hap_gt_mismatch"),
+            ("102", "CA", "C", "hap_match"),
+            ("107", "AA", "A", "hap_match"),
+            ("201", "A", "G", "hap_gt_mismatch"),
+            ("201", "AC", "GT", "hap_gt_mismatch"),
+            ("202", "C", "T", "hap_gt_mismatch"),
+            ("213", "A", "G", "hap_match"),
+            ("213", "AC", "GT", "hap_match"),
+            ("214", "C", "T", "hap_match"),
+            ("225", "A", "C", "a_only_pass"),
+            ("403", "A", "T", "a_only_pass"),
+            ("404", "AA", "A", "a_only_pass"),
+            ("501", "CA", "C", "a_only_pass"),
+            ("501", "CAA", "C", "a_only_pass"),
+            ("504", "A", "T", "a_only_pass"),
+            ("506", "AA", "A", "a_only_pass"),
+        ])
+    );
+}
