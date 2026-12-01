@@ -1015,28 +1015,27 @@ fn pure_indel_edit(key: &VariantKey) -> Option<(u64, u64, &[u8])> {
     (is_del || is_ins).then_some((s, e, repl))
 }
 
+/// Unpadded reference interval `[lo, hi)` a pure indel can slide across without changing the
+/// haplotype it produces (`None` for non-pure-indels or out-of-bounds keys).
+pub(crate) fn repeat_span(seq: &[u8], key: &VariantKey) -> Option<(u64, u64)> {
+    let (e_start, e_end, repl) = pure_indel_edit(key)?;
+    let (lo, hi, _) = slide_indel(seq, key, e_start, e_end, repl)?;
+    Some((lo, hi))
+}
+
 /// Reference interval an indel can slide across without changing the haplotype it produces
 /// (e.g. the whole repeat for an indel inside an STR), padded by one anchor base on each side.
 /// Non-indels return their own span. Clustering on this interval keeps differently placed
 /// copies of the same indel in a long repeat in one cluster, however far apart they are.
 pub(crate) fn flex_span(seq: &[u8], key: &VariantKey) -> (u64, u64) {
     let span = key.span();
-    let Some((e_start, e_end, repl)) = pure_indel_edit(key) else {
-        return span;
-    };
-    match slide_indel(seq, key, e_start, e_end, repl) {
-        Some((lo, hi, _)) => (
+    match repeat_span(seq, key) {
+        Some((lo, hi)) => (
             lo.saturating_sub(1).min(span.0),
             (hi + 1).min(seq.len() as u64).max(span.1),
         ),
         None => span,
     }
-}
-
-/// True if `key` is a pure insertion or deletion, i.e. other placements of it (shifted within
-/// a repeat) can produce the same haplotype.
-pub(crate) fn is_pure_indel(key: &VariantKey) -> bool {
-    pure_indel_edit(key).is_some()
 }
 
 /// Canonical (maximally left-shifted) minimal edit `(start, end, repl)` for a pure indel.

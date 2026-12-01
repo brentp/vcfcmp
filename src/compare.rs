@@ -7,7 +7,7 @@ use rust_lapper::{Interval, Lapper};
 
 use crate::haplotype::{
     HAP_WINDOW_BP, HapContext, HapContextGroup, HapVariant, HaplotypeSummary, MatchMode,
-    canonical_edit, flex_span, is_pure_indel, reconcile_contig,
+    canonical_edit, flex_span, reconcile_contig, repeat_span,
 };
 use crate::homopolymer::annotate_homopolymer_distance;
 use crate::reference::Reference;
@@ -440,12 +440,14 @@ impl<'a> IntervalIndex<'a> {
         }
     }
 
+    /// Return records whose span overlaps `[start - slop, end + slop)`, sorted by key.
+    /// `exclude: Some(key)` omits that key; `None` keeps every overlapping record.
     fn overlapping(
         &self,
         start: u64,
         end: u64,
         slop: u64,
-        exclude: &VariantKey,
+        exclude: Option<&VariantKey>,
     ) -> Vec<&'a VariantRecord> {
         let q_start = start.saturating_sub(slop);
         let q_end = end.saturating_add(slop);
@@ -454,7 +456,7 @@ impl<'a> IntervalIndex<'a> {
             .lapper
             .find(q_start, q_end)
             .map(|iv| self.records[iv.val])
-            .filter(|rec| &rec.key != exclude)
+            .filter(|rec| exclude.is_none_or(|ex| &rec.key != ex))
             .collect();
         out.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         out
@@ -572,21 +574,21 @@ pub fn compare_contig(
 
         let overlapping_other = match category {
             Category::AOnlyPass | Category::AOnlyFilt => b_idx
-                .overlapping(v_start, v_end, overlap_slop, key)
+                .overlapping(v_start, v_end, overlap_slop, Some(key))
                 .into_iter()
                 .map(|r| r.format_overlap_summary())
                 .collect(),
             Category::BOnlyPass | Category::BOnlyFilt => a_idx
-                .overlapping(v_start, v_end, overlap_slop, key)
+                .overlapping(v_start, v_end, overlap_slop, Some(key))
                 .into_iter()
                 .map(|r| r.format_overlap_summary())
                 .collect(),
             _ => {
                 let mut ov = Vec::new();
-                for r in a_idx.overlapping(v_start, v_end, overlap_slop, key) {
+                for r in a_idx.overlapping(v_start, v_end, overlap_slop, Some(key)) {
                     ov.push(format!("a:{}", r.format_overlap_summary()));
                 }
-                for r in b_idx.overlapping(v_start, v_end, overlap_slop, key) {
+                for r in b_idx.overlapping(v_start, v_end, overlap_slop, Some(key)) {
                     ov.push(format!("b:{}", r.format_overlap_summary()));
                 }
                 ov
@@ -667,20 +669,28 @@ pub fn compare_contig(
                 // If a two-sided row matched on only one side, split off the unmatched side.
                 let split_row = match (in_a, in_b) {
                     (true, false) if row.b.is_some() => {
-                        Some(split_unmatched_side(row, true, &a_idx, overlap_slop))
+                        Some(split_unmatched_side(row, true, &a_idx, &b_idx, overlap_slop))
                     }
                     (false, true) if row.a.is_some() => {
-                        Some(split_unmatched_side(row, false, &b_idx, overlap_slop))
+                        Some(split_unmatched_side(row, false, &a_idx, &b_idx, overlap_slop))
                     }
                     _ => None,
                 };
 
                 row.category = pass.target;
-                for (active, labels) in [(in_a, &b_labels), (in_b, &a_labels)] {
+                let two_sided = row.a.is_some() && row.b.is_some();
+                for (active, prefix, labels) in [(in_a, "b:", &b_labels), (in_b, "a:", &a_labels)] {
                     if active {
                         for (other, label) in labels {
-                            if *other != idx && !row.overlapping_other.contains(label) {
-                                row.overlapping_other.push(label.clone());
+                            if *other != idx {
+                                let entry = if two_sided {
+                                    format!("{prefix}{label}")
+                                } else {
+                                    label.clone()
+                                };
+                                if !row.overlapping_other.contains(&entry) {
+                                    row.overlapping_other.push(entry);
+                                }
                             }
                         }
                     }
@@ -722,6 +732,8 @@ pub fn compare_contig(
             result.discordant.push(cr.row);
         }
     }
+    // Keep contig rows coordinate-sorted (rows detached by `split_unmatched_side` were appended).
+    result.discordant[contig_start..].sort_by(|a, b| a.key.cmp(&b.key));
 
     if let Some(seq) = seq {
         annotate_homopolymer_distance(
@@ -779,7 +791,7 @@ fn event_groups(
     keep: impl Fn(&VariantKey) -> bool,
 ) -> HashMap<CanonEdit, EventGroup> {
     let mut keys_by_edit: HashMap<CanonEdit, Vec<VariantKey>> = HashMap::new();
-    for key in map.keys().filter(|k| is_pure_indel(k) && keep(k)) {
+    for key in map.keys().filter(|k| keep(k)) {
         if let Some(ce) = canonical_edit(seq, key) {
             keys_by_edit.entry(ce).or_default().push(key.clone());
         }
@@ -796,18 +808,36 @@ fn event_groups(
                 keys.len() > 1 && {
                     let (lo, hi) = keys
                         .iter()
-                        .map(|k| flex_span(seq, k))
+                        .filter_map(|k| repeat_span(seq, k))
                         .fold((u64::MAX, 0), |(lo, hi), (s, e)| (lo.min(s), hi.max(e)));
-                    // An indel that slides across the whole range (e.g. another deletion in the
-                    // same homopolymer) keeps the repeat intact, so it does not block.
-                    idx.lapper.find(lo, hi).any(|iv| {
-                        let other = &idx.records[iv.val].key;
-                        if keys.contains(other) {
-                            return false;
-                        }
-                        let (o_lo, o_hi) = flex_span(seq, other);
-                        !(is_pure_indel(other) && o_lo <= lo && o_hi >= hi)
-                    })
+                    let is_ins = !ce.2.is_empty();
+                    let q_lo = if is_ins { lo.saturating_sub(1) } else { lo };
+                    // Only edits that actually hit the unpadded repeat `[lo, hi)` can break it
+                    // (flanking SNPs on the anchor base do not). Another pure indel that slides
+                    // across the whole range keeps the repeat intact, so it does not block.
+                    lo < hi
+                        && idx.lapper.find(q_lo, hi).any(|iv| {
+                            let other = &idx.records[iv.val].key;
+                            if keys.contains(other) {
+                                return false;
+                            }
+                            let (e_start, e_end, _) = other.minimal_edit();
+                            let hits_repeat = if e_start == e_end {
+                                // For insertion groups, a foreign insertion exactly at `lo` or
+                                // `hi` counts as a hit on purpose: two insertions at the same
+                                // point have an ambiguous order, so this errs toward blocking.
+                                if is_ins {
+                                    lo <= e_start && e_start <= hi
+                                } else {
+                                    lo < e_start && e_start < hi
+                                }
+                            } else {
+                                e_start < hi && e_end > lo
+                            };
+                            hits_repeat
+                                && !repeat_span(seq, other)
+                                    .is_some_and(|(o_lo, o_hi)| o_lo <= lo && o_hi >= hi)
+                        })
                 }
             });
             let any_pass = keys.iter().any(|k| map[k].is_pass());
@@ -886,11 +916,14 @@ fn apply_merges(
     removed
 }
 
-/// Detach the unmatched side (`!keep_a`) from a two-sided row into its own unshared row.
+/// Detach the unmatched side (`!keep_a`) from a two-sided row into its own unshared row,
+/// refreshing `overlapping_other` on both single-sided rows without two-sided `a:`/`b:` prefixes
+/// and without hiding the exact-site record on the opposite side.
 fn split_unmatched_side(
     row: &mut DiscordantVariant,
     keep_a: bool,
-    other_idx: &IntervalIndex<'_>,
+    a_idx: &IntervalIndex<'_>,
+    b_idx: &IntervalIndex<'_>,
     overlap_slop: u64,
 ) -> DiscordantVariant {
     let detached = if keep_a {
@@ -905,11 +938,15 @@ fn split_unmatched_side(
         (false, false) => Category::AOnlyFilt,
     };
     let (v_start, v_end) = row.key.span();
-    let overlapping_other = other_idx
-        .overlapping(v_start, v_end, overlap_slop, &row.key)
-        .into_iter()
-        .map(|r| r.format_overlap_summary())
-        .collect();
+    let overlaps = |idx: &IntervalIndex<'_>| {
+        idx.overlapping(v_start, v_end, overlap_slop, None)
+            .into_iter()
+            .map(|r| r.format_overlap_summary())
+            .collect()
+    };
+    let (kept_other_idx, detached_other_idx) = if keep_a { (b_idx, a_idx) } else { (a_idx, b_idx) };
+    row.overlapping_other = overlaps(kept_other_idx);
+    let overlapping_other = overlaps(detached_other_idx);
     let (a, b) = if keep_a { (None, Some(detached)) } else { (Some(detached), None) };
     DiscordantVariant {
         chrom: row.chrom.clone(),

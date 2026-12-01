@@ -310,10 +310,11 @@ impl VcfSource {
         }
     }
 
-    /// Parse one biallelic record (spanning-deletion `*` and gVCF `<NON_REF>` / `<*>`
-    /// placeholder ALTs are ignored). Errors on a record with more than one real ALT allele:
-    /// splitting a `1/2` call into two independent hets loses the fact that the alleles are on
-    /// different haplotypes, which makes genotype and haplotype matching unreliable.
+    /// Parse one record (spanning-deletion `*` and gVCF `<NON_REF>` / `<*>` placeholder ALTs are
+    /// ignored). In site-only mode, errors on any record with more than one real ALT allele; in
+    /// sample mode, checks the selected sample's GT first and errors only when the sample carries
+    /// more than one distinct real ALT (e.g. `1/2`), since splitting a `1/2` call into two
+    /// independent hets loses that the alleles sit on different haplotypes.
     fn parse_record(
         &mut self,
         record: &bcf::Record,
@@ -329,44 +330,58 @@ impl VcfSource {
             return Ok(None);
         }
         let pos = pos as u64;
-        let mut real_alts = alleles
-            .iter()
-            .enumerate()
-            .skip(1)
-            .filter(|(_, a)| !is_placeholder_alt(a));
-        let Some((alt_i, alt_bytes)) = real_alts.next() else {
+        let mut real_alts = alleles[1..].iter().filter(|a| !is_placeholder_alt(a));
+        let Some(&first_alt) = real_alts.next() else {
             return Ok(None);
         };
-        if real_alts.next().is_some() {
+
+        let multiallelic_err = |sample_gt: Option<String>| {
             let alts: Vec<String> = alleles[1..]
                 .iter()
                 .map(|a| String::from_utf8_lossy(a).into_owned())
                 .collect();
-            bail!(
-                "Multiallelic record in {} at {chrom}:{} (ALT={}): split multiallelics first with \
-                 `--normalize` or `bcftools norm -m -any`",
+            let reason = match sample_gt {
+                Some(gt) => format!("sample GT {gt} carries more than one ALT; "),
+                None => String::new(),
+            };
+            anyhow::anyhow!(
+                "Multiallelic record in {} at {chrom}:{} (ALT={}): {reason}split multiallelics \
+                 first with `--normalize` or `bcftools norm -m -any`",
                 self.label,
                 pos + 1,
                 alts.join(",")
-            );
-        }
+            )
+        };
 
-        // Parse sample GT / DP / GQ if in sample mode.
+        // Parse sample GT / DP / GQ if in sample mode, selecting the single real ALT carried by
+        // the sample (non-carrier sites such as `0/0` or `./.` at multiallelic records are skipped).
         // Records lacking FORMAT/GT (common in some SV/CNV callers) are skipped and counted.
-        let (gt_class, dp, gq) = if let Some(sidx) = sample_idx {
+        let (alt_bytes, gt_class, dp, gq) = if let Some(sidx) = sample_idx {
             let Ok(gts) = record.genotypes() else {
                 self.stats.missing_gt += 1;
                 return Ok(None);
             };
             let gt = gts.get(sidx);
             let ploidy = gt.len();
+            let mut chosen_alt: Option<usize> = None;
             let mut alt_count = 0usize;
             let mut miss_count = 0usize;
             for a in gt.iter() {
                 match *a {
-                    GenotypeAllele::Unphased(i) | GenotypeAllele::Phased(i)
-                        if i as usize == alt_i =>
-                    {
+                    GenotypeAllele::Unphased(i) | GenotypeAllele::Phased(i) if i > 0 => {
+                        let idx = i as usize;
+                        let Some(alt) = alleles.get(idx) else {
+                            continue;
+                        };
+                        if is_placeholder_alt(alt) {
+                            continue;
+                        }
+                        if let Some(prev) = chosen_alt
+                            && prev != idx
+                        {
+                            return Err(multiallelic_err(Some(gt.to_string())));
+                        }
+                        chosen_alt = Some(idx);
                         alt_count += 1;
                     }
                     GenotypeAllele::UnphasedMissing | GenotypeAllele::PhasedMissing => {
@@ -375,10 +390,10 @@ impl VcfSource {
                     _ => {}
                 }
             }
-            if alt_count == 0 {
-                // Sample does not carry this ALT allele (0/0, ./., or carrier of another ALT).
+            let Some(alt_i) = chosen_alt else {
+                // Sample does not carry any real ALT allele (0/0, ./., or placeholder only).
                 return Ok(None);
-            }
+            };
             let gt_class = match (ploidy, alt_count, miss_count) {
                 (1, 1, _) => GenotypeClass::HaploidAlt,
                 (2, 2, _) => GenotypeClass::HomAlt,
@@ -390,12 +405,21 @@ impl VcfSource {
                 },
             };
             (
+                alleles[alt_i],
                 gt_class,
                 extract_format_int(record, b"DP", sidx),
                 extract_format_int(record, b"GQ", sidx),
             )
         } else {
-            (GenotypeClass::SiteOnly, extract_info_int(record, b"DP"), None)
+            if real_alts.next().is_some() {
+                return Err(multiallelic_err(None));
+            }
+            (
+                first_alt,
+                GenotypeClass::SiteOnly,
+                extract_info_int(record, b"DP"),
+                None,
+            )
         };
 
         // FILTER: empty (.) or PASS-only is treated as PASS.

@@ -1815,6 +1815,7 @@ fn test_multiallelic_records_are_rejected() {
         .failure()
         .stderr(predicate::str::contains("Multiallelic record"))
         .stderr(predicate::str::contains("chr1:301 (ALT=A,T)"))
+        .stderr(predicate::str::contains("sample GT 1/2 carries more than one ALT"))
         .stderr(predicate::str::contains("--normalize"));
 
     // Spanning-deletion `*` and gVCF `<NON_REF>` placeholder ALTs are not real alleles.
@@ -1915,5 +1916,183 @@ fn test_prior_pass_context_and_phase3_unmatched_repeat_breaker() {
             ("504", "A", "T", "a_only_pass"),
             ("506", "AA", "A", "a_only_pass"),
         ])
+    );
+}
+
+#[test]
+fn test_multiallelic_non_carrier_and_single_alt_in_sample_mode() {
+    let dir = tempdir().unwrap();
+    write_fasta_with_patches(
+        &dir.path().join("ref.fa"),
+        &[("chr1", 200, &[(10, "C"), (20, "C"), (30, "C")])],
+    );
+    // In sample mode, multiallelic sites where the target sample is 0/0, 0/2, or 2/2 are handled
+    // cleanly without requiring --normalize; only 1/2 (or site-only multiallelics) fail.
+    write_gt_vcf(
+        &dir.path().join("a.vcf"),
+        &[
+            (10, "C", "A,T", "0/0"),
+            (20, "C", "A,T", "0/2"),
+            (30, "C", "A,T", "2/2"),
+        ],
+    );
+    write_gt_vcf(
+        &dir.path().join("b.vcf"),
+        &[(20, "C", "T", "0/1"), (30, "C", "T", "1/1")],
+    );
+    run_snpindel(dir.path(), "cohort_ok", &[])
+        .success()
+        .stdout(predicate::str::contains("| ALL | 2 | 2 | 0 | 0 | 1.0000 | 1.0000 | 1.0000 |"));
+
+    // Site-only multiallelic records are still rejected.
+    let site_only = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=200>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO
+chr1\t10\t.\tC\tA,T\t50\tPASS\t.
+";
+    write_file(&dir.path().join("a.vcf"), site_only);
+    write_file(&dir.path().join("b.vcf"), site_only);
+    run_snpindel(dir.path(), "site_multi", &[])
+        .failure()
+        .stderr(predicate::str::contains("Multiallelic record"));
+}
+
+#[test]
+fn test_split_unmatched_side_keeps_sorted_order_and_clean_overlaps() {
+    let dir = tempdir().unwrap();
+    write_fasta_with_patches(&dir.path().join("ref.fa"), &[("chr1", 300, &[(20, "CG"), (200, "A")])]);
+    // At 20..21: A's 20:C>T 0/1 + 21:G>A 0/1 match B's 20:CG>TA 0/1, splitting off B's
+    // two-sided gt_mismatch 21:G>A 1/1 as b_only_pass. Pos 200 sits later on the same contig.
+    write_gt_vcf(
+        &dir.path().join("a.vcf"),
+        &[(20, "C", "T", "0/1"), (21, "G", "A", "0/1"), (200, "A", "G", "0/1")],
+    );
+    write_gt_vcf(
+        &dir.path().join("b.vcf"),
+        &[(20, "CG", "TA", "0/1"), (21, "G", "A", "1/1")],
+    );
+    run_snpindel(dir.path(), "split_sort", &[]).success();
+
+    let (_, rows) = parse_tsv(&dir.path().join("split_sort.variants.tsv"));
+    let got: Vec<(&str, &str, &str)> = rows
+        .iter()
+        .map(|r| (r["pos"].as_str(), r["ref"].as_str(), r["category"].as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("20", "C", "hap_match"),
+            ("20", "CG", "hap_match"),
+            ("21", "G", "hap_match"),
+            ("21", "G", "b_only_pass"),
+            ("200", "A", "a_only_pass"),
+        ]
+    );
+    // Kept A-side row has clean unprefixed, deduplicated overlapping_other entries.
+    assert_eq!(
+        rows[2]["overlapping_other"],
+        "20:CG>TA:PASS:0/1;21:G>A:PASS:1/1"
+    );
+    // Detached B-side row still reports A's exact-site call at pos 21.
+    assert_eq!(rows[3]["overlapping_other"], "21:G>A:PASS:0/1");
+}
+
+#[test]
+fn test_event_groups_ignores_flanking_anchor_snps_but_blocks_internal_edits() {
+    let dir = tempdir().unwrap();
+    // 1-based blocks: 101..109, 201..209, 301..309 are each `GCAAAAAAT` (AAAAAA at +2..+8).
+    // - Block 1: SNP on left anchor (102:C>G) must NOT block merging 102:CA>C + 107:AA>A -> 1/1.
+    // - Block 2: SNP on right flank (209:T>G) must NOT block merging 202:CA>C + 207:AA>A -> 1/1.
+    // - Block 3: foreign insertion inside the repeat (305:A>AG) MUST block merging 302 + 307.
+    write_fasta_with_patches(
+        &dir.path().join("ref.fa"),
+        &[(
+            "chr1",
+            400,
+            &[(101, "GCAAAAAAT"), (201, "GCAAAAAAT"), (301, "GCAAAAAAT")],
+        )],
+    );
+    write_gt_vcf(
+        &dir.path().join("a.vcf"),
+        &[
+            (102, "C", "G", "0/1"),
+            (102, "CA", "C", "0/1"),
+            (107, "AA", "A", "0/1"),
+            (202, "CA", "C", "0/1"),
+            (207, "AA", "A", "0/1"),
+            (209, "T", "G", "0/1"),
+            (302, "CA", "C", "0/1"),
+            (305, "A", "AG", "1/1"),
+            (307, "AA", "A", "0/1"),
+        ],
+    );
+    write_gt_vcf(
+        &dir.path().join("b.vcf"),
+        &[
+            (102, "C", "G", "0/1"),
+            (102, "CA", "C", "1/1"),
+            (202, "CA", "C", "1/1"),
+            (209, "T", "G", "0/1"),
+            (302, "CA", "C", "1/1"),
+            (305, "A", "AG", "1/1"),
+        ],
+    );
+    run_snpindel(dir.path(), "anchor_block", &[])
+        .success()
+        .stdout(predicate::str::contains(
+            "Deduplicated alternate representations:** A=2, B=0",
+        ));
+
+    // Blocks 1 & 2 merge and match cleanly (0 discordant rows); Block 3 stays unmerged.
+    assert_eq!(
+        categories(&dir.path().join("anchor_block.variants.tsv")),
+        owned(&[("302", "CA", "C", "gt_mismatch"), ("307", "AA", "A", "a_only_pass")])
+    );
+}
+
+#[test]
+fn test_two_sided_hap_match_prefixes_overlapping_other() {
+    let dir = tempdir().unwrap();
+    write_fasta_with_patches(&dir.path().join("ref.fa"), &[("chr1", 100, &[(10, "AC")])]);
+    // 10:A>G is a two-sided gt_mismatch (A=1/1, B=0/1) matched on BOTH sides in Pass 1 alongside
+    // A's 11:C>T 0/1 and B's 10:AC>GT 0/1, so it stays two-sided as hap_match.
+    write_gt_vcf(
+        &dir.path().join("a.vcf"),
+        &[(10, "A", "G", "1/1"), (11, "C", "T", "0/1")],
+    );
+    write_gt_vcf(
+        &dir.path().join("b.vcf"),
+        &[(10, "A", "G", "0/1"), (10, "AC", "GT", "0/1")],
+    );
+    run_snpindel(dir.path(), "two_sided_ov", &[]).success();
+
+    let (_, rows) = parse_tsv(&dir.path().join("two_sided_ov.variants.tsv"));
+    let shared = rows
+        .iter()
+        .find(|r| r["pos"] == "10" && r["ref"] == "A" && r["alt"] == "G")
+        .expect("two-sided 10:A>G hap_match row");
+    assert_eq!(shared["category"], "hap_match");
+    let entries: Vec<&str> = shared["overlapping_other"].split(';').collect();
+    assert!(
+        entries
+            .iter()
+            .all(|e| e.starts_with("a:") || e.starts_with("b:")),
+        "expected every entry on two-sided row to be prefixed with a:/b:, got: {:?}",
+        entries
+    );
+    assert_eq!(entries, vec!["b:10:AC>GT:PASS:0/1", "a:11:C>T:PASS:0/1"]);
+
+    // One-sided partner rows keep unprefixed labels.
+    let one_sided = rows
+        .iter()
+        .find(|r| r["pos"] == "11" && r["ref"] == "C" && r["alt"] == "T")
+        .expect("one-sided 11:C>T hap_match row");
+    assert!(
+        one_sided["overlapping_other"]
+            .split(';')
+            .all(|e| !e.starts_with("a:") && !e.starts_with("b:")),
+        "expected unprefixed entries on one-sided row, got: {}",
+        one_sided["overlapping_other"]
     );
 }
