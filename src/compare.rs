@@ -12,7 +12,7 @@ use crate::haplotype::{
 use crate::homopolymer::annotate_homopolymer_distance;
 use crate::reference::Reference;
 use crate::region::RegionSet;
-use crate::variant::{GenotypeClass, VarType, VariantKey, VariantRecord};
+use crate::variant::{GenotypeClass, VarType, VariantKey, VariantRecord, is_symbolic};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Category {
@@ -333,6 +333,10 @@ pub struct ComparisonResult {
     /// Alternate/duplicate representations of the same variant within A or B deduplicated
     /// during comparison and haplotype reconciliation.
     pub dedup_alt_reps: SidePair,
+    /// Non-symbolic in-region records whose REF allele did not match the FASTA sequence.
+    pub ref_mismatch: SidePair,
+    /// Non-symbolic in-region records extending past the contig end in the FASTA.
+    pub out_of_bounds: SidePair,
     /// Exact `shared_pass` counts by [`VarType`] index (never stored as rows).
     exact_shared: [u64; 4],
     exact_shared_titv: TiTvCounts,
@@ -518,6 +522,10 @@ pub fn compare_contig(
         let b_merges = plan_merges(&b_map, &b_groups, &a_map, &a_groups, in_region);
         result.dedup_alt_reps.a += apply_merges(&mut a_map, a_merges, in_region);
         result.dedup_alt_reps.b += apply_merges(&mut b_map, b_merges, in_region);
+        let (a_mm, a_oob) = count_ref_issues(seq, &a_map, in_region);
+        let (b_mm, b_oob) = count_ref_issues(seq, &b_map, in_region);
+        result.ref_mismatch += SidePair { a: a_mm, b: b_mm };
+        result.out_of_bounds += SidePair { a: a_oob, b: b_oob };
     }
     let (a_map, b_map) = (&a_map, &b_map);
 
@@ -852,9 +860,10 @@ fn event_groups(
 }
 
 /// Plan the collapse of each multi-placement event group in `map` (see [`EventGroup`]). Returns
-/// `(keep, remove, upgrade)` per merged group. The kept placement prefers agreeing with the other
-/// VCF's merged genotype for the same event, then inside --region, then a shared candidate key,
-/// then higher GQ, then leftmost key.
+/// `(keep, remove, upgrade)` per merged group. The kept placement prefers inside --region (so an
+/// in-region placement is never evicted in favor of an out-of-region duplicate), then agreeing
+/// with the other VCF's merged genotype for the same event, then a shared candidate key, then
+/// higher GQ, then leftmost key.
 fn plan_merges(
     map: &VariantMap,
     groups: &HashMap<CanonEdit, EventGroup>,
@@ -876,8 +885,8 @@ fn plan_merges(
                     let r = &map[*k];
                     let gt = if group.upgrade { &GenotypeClass::HomAlt } else { &r.gt };
                     (
-                        other_gts.contains(&gt),
                         in_region(k),
+                        other_gts.contains(&gt),
                         other_pool.contains(k),
                         r.gq,
                         Reverse(*k),
@@ -1427,6 +1436,25 @@ fn dedup_side_post_reconcile(
     }
 }
 
+/// Count non-symbolic records passing `keep` whose REF disagrees with `seq` or extends past `seq`.
+fn count_ref_issues(
+    seq: &[u8],
+    map: &VariantMap,
+    keep: impl Fn(&VariantKey) -> bool,
+) -> (u64, u64) {
+    let seq_len = seq.len() as u64;
+    let (mut mismatch, mut oob) = (0u64, 0u64);
+    for key in map.keys().filter(|k| keep(k) && !is_symbolic(&k.alt_allele)) {
+        let (s, e) = key.span();
+        if e > seq_len {
+            oob += 1;
+        } else if &seq[s as usize..e as usize] != key.ref_allele.as_bytes() {
+            mismatch += 1;
+        }
+    }
+    (mismatch, oob)
+}
+
 /// Consolidate per-contig haplotype reconciliation diagnostics and print warnings once.
 pub fn finalize_haplotype_report(result: &mut ComparisonResult) {
     let report = result.haplotype.get_or_insert_with(HaplotypeReport::default);
@@ -1444,15 +1472,22 @@ pub fn finalize_haplotype_report(result: &mut ComparisonResult) {
             "Warning: contig '{c}' not found in FASTA; skipping haplotype reconciliation on this contig"
         );
     }
-    let all_passes = [&report.genotype, &report.allele, &report.filtered];
-    let ref_mismatch: usize = all_passes.iter().map(|s| s.clusters_skipped_ref_mismatch).sum();
-    let oob: usize = all_passes.iter().map(|s| s.clusters_skipped_out_of_bounds).sum();
-    if ref_mismatch > 0 {
+    let mm = result.ref_mismatch;
+    if mm.a + mm.b > 0 {
         eprintln!(
-            "Warning: skipped {ref_mismatch} haplotype cluster(s) because VCF REF allele did not match FASTA (check reference genome build)"
+            "Warning: {} VCF record(s) (A={}, B={}) had a REF allele that did not match the FASTA (check reference genome build)",
+            mm.a + mm.b,
+            mm.a,
+            mm.b
         );
     }
-    if oob > 0 {
-        eprintln!("Warning: skipped {oob} haplotype cluster(s) extending past contig end in FASTA");
+    let oob = result.out_of_bounds;
+    if oob.a + oob.b > 0 {
+        eprintln!(
+            "Warning: {} VCF record(s) (A={}, B={}) extended past the contig end in the FASTA",
+            oob.a + oob.b,
+            oob.a,
+            oob.b
+        );
     }
 }

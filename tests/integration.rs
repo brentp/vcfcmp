@@ -874,8 +874,11 @@ chr1\t15\t.\tG\tC\t50\tPASS\t.\tGT\t0/1
         ])
         .assert()
         .success()
-        .stderr(predicate::str::contains("VCF REF allele did not match FASTA"))
-        .stdout(predicate::str::contains("1 cluster(s) skipped due to REF/FASTA mismatch"));
+        .stderr(predicate::str::contains(
+            "4 VCF record(s) (A=1, B=3) had a REF allele that did not match the FASTA",
+        ))
+        .stdout(predicate::str::contains("REF/FASTA mismatches:** A=1, B=3 record(s)"))
+        .stdout(predicate::str::contains("(1 cluster(s) with REF/FASTA mismatch)"));
 }
 
 #[test]
@@ -2095,4 +2098,67 @@ fn test_two_sided_hap_match_prefixes_overlapping_other() {
         "expected unprefixed entries on one-sided row, got: {}",
         one_sided["overlapping_other"]
     );
+}
+
+#[test]
+fn test_plan_merges_keeps_in_region_over_gt_matching_out_of_region() {
+    let dir = tempdir().unwrap();
+    // 1-based: 1..10 C's, 11..20 A's. --region chr1:1-12 cuts the A run.
+    write_file(&dir.path().join("ref.fa"), &format!(">chr1\nCCCCCCCCCCAAAAAAAAAA{}\n", "ACGT".repeat(10)));
+    // A has an in-region 1/1 placement (pos 10) and an out-of-region 0/1 placement (pos 19).
+    // B has an out-of-region 0/1 placement (pos 15). Even though pos 19 agrees with B's 0/1 GT,
+    // Phase 0 must NOT evict in-region pos 10 (which would drop the locus from the region).
+    write_gt_vcf(
+        &dir.path().join("a.vcf"),
+        &[(10, "CA", "C", "1/1"), (19, "AA", "A", "0/1")],
+    );
+    write_gt_vcf(&dir.path().join("b.vcf"), &[(15, "AA", "A", "0/1")]);
+
+    run_snpindel(dir.path(), "keep_in_reg", &["--region", "chr1:1-12"])
+        .success()
+        // Genotype-level: 0 TP, 1 FN, 1 FP (both sides of the hap_gt_mismatch group);
+        // Allele-level: 1 TP on each side (10:CA>C 1/1 <-> 15:AA>A 0/1).
+        .stdout(predicate::str::contains("| ALL | 0 | 0 | 1 | 1 |"))
+        .stdout(predicate::str::contains("| ALL | 1 | 1 | 0 | 0 |"));
+
+    assert_eq!(
+        categories(&dir.path().join("keep_in_reg.variants.tsv")),
+        owned(&[
+            ("10", "CA", "C", "hap_gt_mismatch"),
+            ("15", "AA", "A", "hap_gt_mismatch"),
+        ])
+    );
+}
+
+#[test]
+fn test_filtered_pass_ref_mismatch_reported_in_summary_and_stderr() {
+    let dir = tempdir().unwrap();
+    // Wrong FASTA (all T's) with one bad A PASS record next to one B PASS and one B LowQual
+    // record: both genotype/allele passes and the filter-aware pass encounter it, but the
+    // record-level diagnostic reports exact counts (A=1, B=2) without double-counting passes.
+    write_file(&dir.path().join("ref.fa"), ">chr1\nTTTTTTTTTTTTTTTTTTTT\n");
+    let header = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=20>
+##FILTER=<ID=LowQual,Description=\"Low quality\">
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+";
+    write_file(&dir.path().join("a.vcf"), &format!("{header}chr1\t2\t.\tCG\tTA\t50\tPASS\t.\tGT\t0/1\n"));
+    write_file(
+        &dir.path().join("b.vcf"),
+        &format!(
+            "{header}chr1\t2\t.\tC\tT\t50\tPASS\t.\tGT\t0/1\n\
+chr1\t3\t.\tG\tA\t50\tLowQual\t.\tGT\t0/1\n"
+        ),
+    );
+
+    run_snpindel(dir.path(), "filt_ref_err", &[])
+        .success()
+        .stderr(predicate::str::contains(
+            "3 VCF record(s) (A=1, B=2) had a REF allele that did not match the FASTA",
+        ))
+        .stdout(predicate::str::contains("REF/FASTA mismatches:** A=1, B=2 record(s)"))
+        .stdout(predicate::str::contains("filter-aware (PASS vs filtered, allele-level)"))
+        .stdout(predicate::str::contains("(1 cluster(s) with REF/FASTA mismatch)"));
 }

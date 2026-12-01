@@ -47,6 +47,25 @@ fn hap_pass_line(s: &mut String, label: &str, target: &str, hs: &HaplotypeSummar
             hs.unevaluated_b_variants,
             hs.candidate_b_variants
         );
+        let mut reasons = Vec::new();
+        if hs.clusters_skipped_too_large > 0 {
+            reasons.push(format!("{} cluster(s) hit size/state cap", hs.clusters_skipped_too_large));
+        }
+        if hs.clusters_skipped_ref_mismatch > 0 {
+            reasons.push(format!(
+                "{} cluster(s) with REF/FASTA mismatch",
+                hs.clusters_skipped_ref_mismatch
+            ));
+        }
+        if hs.clusters_skipped_out_of_bounds > 0 {
+            reasons.push(format!(
+                "{} cluster(s) past contig end",
+                hs.clusters_skipped_out_of_bounds
+            ));
+        }
+        if !reasons.is_empty() {
+            let _ = write!(line, " ({})", reasons.join(", "));
+        }
     }
     let _ = writeln!(s, "{line}");
 }
@@ -97,29 +116,7 @@ pub fn format_summary_md(result: &ComparisonResult, meta: &ReportMetadata<'_>) -
         let _ = writeln!(s, "- **Overlap slop:** {} bp", meta.args.overlap_slop);
     }
     if let Some(ref hr) = result.haplotype {
-        let g = &hr.genotype;
         let mut msg = "- **Haplotype reconciliation:** enabled (`--fasta`)".to_string();
-        if g.clusters_skipped_too_large > 0 {
-            let _ = write!(
-                msg,
-                "; {} dense cluster(s) hit size/state cap",
-                g.clusters_skipped_too_large
-            );
-        }
-        if g.clusters_skipped_ref_mismatch > 0 {
-            let _ = write!(
-                msg,
-                "; {} cluster(s) skipped due to REF/FASTA mismatch",
-                g.clusters_skipped_ref_mismatch
-            );
-        }
-        if g.clusters_skipped_out_of_bounds > 0 {
-            let _ = write!(
-                msg,
-                "; {} cluster(s) skipped (past FASTA contig end)",
-                g.clusters_skipped_out_of_bounds
-            );
-        }
         if !hr.contigs_missing_in_fasta.is_empty() {
             let _ = write!(
                 msg,
@@ -141,6 +138,20 @@ pub fn format_summary_md(result: &ComparisonResult, meta: &ReportMetadata<'_>) -
             "filter-aware (PASS vs filtered, allele-level)",
             "hap_*_filt*",
             &hr.filtered,
+        );
+    }
+    if result.ref_mismatch.a + result.ref_mismatch.b > 0 {
+        let _ = writeln!(
+            s,
+            "- **REF/FASTA mismatches:** A={}, B={} record(s) (check reference genome build)",
+            result.ref_mismatch.a, result.ref_mismatch.b
+        );
+    }
+    if result.out_of_bounds.a + result.out_of_bounds.b > 0 {
+        let _ = writeln!(
+            s,
+            "- **Records past FASTA contig end:** A={}, B={}",
+            result.out_of_bounds.a, result.out_of_bounds.b
         );
     }
     if meta.args.vep {
