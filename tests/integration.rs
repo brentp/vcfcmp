@@ -650,7 +650,7 @@ fn test_real_vep_rs_embedded_end_to_end() {
         .args(["vep", "--version"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("vep 1.0.0"));
+        .stdout(predicate::str::contains("vep 1.1.0"));
 
     Command::cargo_bin("vcfcmp")
         .unwrap()
