@@ -17,7 +17,6 @@ pub const VAF_HIST_BINS: usize = 100;
 
 const MAX_SCATTER_CONCORDANT: usize = 2_500;
 const MAX_SCATTER_MISMATCH: usize = 1_500;
-const MAX_TRIAGE_ROWS: usize = 250;
 
 /// Matching strictness mode for Precision/Recall.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1054,7 +1053,7 @@ pub fn aggregate_tsv_files(
         );
     }
 
-    // Sort VAF mismatch triage rows by |b_vaf - a_vaf| descending and cap to MAX_TRIAGE_ROWS.
+    // Sort all VAF mismatch rows by |b_vaf - a_vaf| descending for `<prefix>.vaf_mismatches.tsv`.
     vaf_mismatches.sort_by(|x, y| {
         let dx = (x.b_vaf - x.a_vaf).abs();
         let dy = (y.b_vaf - y.a_vaf).abs();
@@ -1062,7 +1061,6 @@ pub fn aggregate_tsv_files(
             .then_with(|| x.chrom.cmp(&y.chrom))
             .then_with(|| x.pos.cmp(&y.pos))
     });
-    vaf_mismatches.truncate(MAX_TRIAGE_ROWS);
 
     let mut scatter_points = concordant_scatter;
     scatter_points.extend(mismatch_scatter);

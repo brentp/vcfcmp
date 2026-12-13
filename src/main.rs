@@ -20,7 +20,9 @@ use clap::Parser;
 use crate::aggregate::{VafBins, aggregate_tsv_files, resolve_inputs};
 use crate::cli::{Cli, Commands, ReportArgs, SnpIndelArgs};
 use crate::compare::{CompareOptions, ComparisonResult, compare_contig, finalize_haplotype_report};
-use crate::html_report::{format_stdout_summary, write_aggregate_html, write_aggregate_tsv};
+use crate::html_report::{
+    format_stdout_summary, write_aggregate_html, write_aggregate_tsv, write_vaf_mismatches_tsv,
+};
 use crate::reader::{
     ObservedContigs, SampleMode, VcfSource, resolve_sample_mode, contig_length_mismatches,
     validate_contigs,
@@ -52,10 +54,12 @@ fn run_report(args: ReportArgs) -> Result<()> {
 
     let html_path = PathBuf::from(format!("{}.report.html", args.prefix));
     let tsv_path = PathBuf::from(format!("{}.report.tsv", args.prefix));
+    let mm_path = PathBuf::from(format!("{}.vaf_mismatches.tsv", args.prefix));
     write_aggregate_tsv(&tsv_path, &report)?;
+    write_vaf_mismatches_tsv(&mm_path, &report)?;
     write_aggregate_html(&html_path, &report)?;
 
-    print!("{}", format_stdout_summary(&report, &html_path, &tsv_path));
+    print!("{}", format_stdout_summary(&report, &html_path, &tsv_path, &mm_path));
     Ok(())
 }
 

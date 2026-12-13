@@ -107,7 +107,7 @@ pub struct SnpIndelArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct ReportArgs {
-    /// Output file prefix (writes <prefix>.report.html and <prefix>.report.tsv)
+    /// Output file prefix (writes <prefix>.report.html, <prefix>.report.tsv, and <prefix>.vaf_mismatches.tsv)
     #[arg(long, default_value = "vcfcmp_report")]
     pub prefix: String,
 

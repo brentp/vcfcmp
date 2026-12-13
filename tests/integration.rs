@@ -2477,6 +2477,17 @@ chr1\t129\t.\tA\tG\t50\tPASS\t.\tGT:DP:VAF\t0/1:100:0.12
     assert!(html.contains("\"vaf_hist\""));
     assert!(html.contains("\"fn_snp\""));
     assert!(html.contains("\"fp_snp\""));
+
+    // Check VAF mismatches TSV contains exact mismatch row (pos 109: a=0.3, b=0.03)
+    let (_, mm_rows) = parse_tsv(&dir.path().join("bench.vaf_mismatches.tsv"));
+    assert_eq!(mm_rows.len(), 1);
+    assert_eq!(mm_rows[0]["chrom"], "chr1");
+    assert_eq!(mm_rows[0]["pos"], "109");
+    assert_eq!(mm_rows[0]["var_type"], "SNP");
+    assert_eq!(mm_rows[0]["a_vaf"], "0.3");
+    assert_eq!(mm_rows[0]["b_vaf"], "0.03");
+    assert_eq!(mm_rows[0]["a_bin"], ">=0.2");
+    assert_eq!(mm_rows[0]["b_bin"], "<0.05");
 }
 
 #[test]

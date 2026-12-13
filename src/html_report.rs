@@ -65,6 +65,52 @@ pub fn write_aggregate_tsv(path: &Path, report: &AggregateReport) -> Result<()> 
     Ok(())
 }
 
+/// Write all allele-level VAF-mismatched variants to `<prefix>.vaf_mismatches.tsv`.
+pub fn write_vaf_mismatches_tsv(path: &Path, report: &AggregateReport) -> Result<()> {
+    ensure_parent_dir(path)?;
+    let file = File::create(path)
+        .with_context(|| format!("Failed to create VAF mismatches TSV {:?}", path))?;
+    let mut w = BufWriter::new(file);
+
+    writeln!(
+        w,
+        "sample\tchrom\tpos\tref\talt\tvar_type\tcategory\ta_vaf\tb_vaf\tdelta_vaf\ta_bin\tb_bin\ta_dp\tb_dp\tregions_in"
+    )?;
+
+    for m in &report.vaf_mismatches {
+        let delta = m.b_vaf - m.a_vaf;
+        let a_dp = m.a_dp.map_or_else(|| ".".to_string(), |v| v.to_string());
+        let b_dp = m.b_dp.map_or_else(|| ".".to_string(), |v| v.to_string());
+        let regs = if m.regions_in.is_empty() {
+            ".".to_string()
+        } else {
+            m.regions_in.join(",")
+        };
+        writeln!(
+            w,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{}\t{}\t{}\t{}\t{}",
+            m.sample,
+            m.chrom,
+            m.pos,
+            m.ref_allele,
+            m.alt_allele,
+            m.var_type,
+            m.category,
+            format_vaf(m.a_vaf),
+            format_vaf(m.b_vaf),
+            delta,
+            m.a_bin,
+            m.b_bin,
+            a_dp,
+            b_dp,
+            regs,
+        )?;
+    }
+
+    w.flush()?;
+    Ok(())
+}
+
 fn write_entity_tsv<W: Write>(
     w: &mut W,
     sample: &str,
@@ -182,7 +228,12 @@ fn write_tsv_row<W: Write>(
 }
 
 /// Format a concise terminal summary (printed to stdout by `vcfcmp report`).
-pub fn format_stdout_summary(report: &AggregateReport, html_path: &Path, tsv_path: &Path) -> String {
+pub fn format_stdout_summary(
+    report: &AggregateReport,
+    html_path: &Path,
+    tsv_path: &Path,
+    mm_path: &Path,
+) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "=== {} ===", report.title);
     let _ = writeln!(
@@ -236,8 +287,9 @@ pub fn format_stdout_summary(report: &AggregateReport, html_path: &Path, tsv_pat
         }
     }
     let _ = writeln!(s, "\nOutputs:");
-    let _ = writeln!(s, "  HTML: {}", html_path.display());
-    let _ = writeln!(s, "  TSV:  {}", tsv_path.display());
+    let _ = writeln!(s, "  HTML:           {}", html_path.display());
+    let _ = writeln!(s, "  TSV:            {}", tsv_path.display());
+    let _ = writeln!(s, "  VAF mismatches: {}", mm_path.display());
     s
 }
 
@@ -303,15 +355,6 @@ fn push_json_opt_f64(s: &mut String, val: Option<f64>) {
             let _ = write!(s, "{v:.6}");
         }
         _ => s.push_str("null"),
-    }
-}
-
-fn push_json_opt_i32(s: &mut String, val: Option<i32>) {
-    match val {
-        Some(v) => {
-            let _ = write!(s, "{v}");
-        }
-        None => s.push_str("null"),
     }
 }
 
@@ -557,40 +600,6 @@ fn serialize_report_json(report: &AggregateReport) -> String {
         s.push_str(",\"l\":");
         push_json_str(&mut s, &pt.label);
         s.push('}');
-    }
-    s.push_str("],\"mismatches\":[");
-    for (i, m) in report.vaf_mismatches.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        s.push_str("{\"sample\":");
-        push_json_str(&mut s, &m.sample);
-        s.push_str(",\"chrom\":");
-        push_json_str(&mut s, &m.chrom);
-        let _ = write!(s, ",\"pos\":{},\"ref\":", m.pos);
-        push_json_str(&mut s, &m.ref_allele);
-        s.push_str(",\"alt\":");
-        push_json_str(&mut s, &m.alt_allele);
-        s.push_str(",\"type\":");
-        push_json_str(&mut s, m.var_type);
-        s.push_str(",\"cat\":");
-        push_json_str(&mut s, &m.category);
-        let _ = write!(s, ",\"a_vaf\":{:.5},\"b_vaf\":{:.5},\"a_bin\":", m.a_vaf, m.b_vaf);
-        push_json_str(&mut s, &m.a_bin);
-        s.push_str(",\"b_bin\":");
-        push_json_str(&mut s, &m.b_bin);
-        s.push_str(",\"a_dp\":");
-        push_json_opt_i32(&mut s, m.a_dp);
-        s.push_str(",\"b_dp\":");
-        push_json_opt_i32(&mut s, m.b_dp);
-        s.push_str(",\"regions\":[");
-        for (ri, rname) in m.regions_in.iter().enumerate() {
-            if ri > 0 {
-                s.push(',');
-            }
-            push_json_str(&mut s, rname);
-        }
-        s.push_str("]}");
     }
     s.push_str("]}");
     s
@@ -876,6 +885,18 @@ const HTML_HEAD_SUFFIX: &str = r##"</title>
   tr.row-global { background: #f1f5f9; font-weight: 700; }
   tr.row-global td { border-top: 1.5px solid var(--border-strong); border-bottom: 1.5px solid var(--border-strong); }
   tr:hover:not(.row-global) td { background: #f8fafc; }
+  th.sortable { cursor: pointer; user-select: none; }
+  th.sortable:hover { background: #eef2f7; color: var(--text); }
+  th.sortable .sort-arrow { margin-left: 3px; font-size: 9.5px; opacity: 0.75; }
+  tr.sample-row { transition: background 0.1s ease; }
+  tr.sample-row.hl-row td { background: #e0f2fe !important; }
+  .sample-dot { transition: opacity 0.12s ease, r 0.12s ease, stroke-width 0.12s ease; cursor: pointer; }
+  .sample-dot.hl-dim { opacity: 0.18 !important; }
+  .sample-dot.hl-focus { opacity: 1 !important; stroke: #0f172a !important; stroke-width: 2.8 !important; }
+  .sample-lbl { transition: opacity 0.12s ease; pointer-events: none; }
+  .sample-lbl.lbl-hidden { opacity: 0; }
+  .sample-lbl.hl-dim:not(.lbl-hidden) { opacity: 0.15 !important; }
+  .sample-lbl.hl-focus { opacity: 1 !important; font-weight: 800 !important; }
   .rate-cell { position: relative; min-width: 82px; }
   .rate-bar {
     display: inline-flex;
@@ -893,9 +914,6 @@ const HTML_HEAD_SUFFIX: &str = r##"</title>
     flex-shrink: 0;
   }
   .bar-fill { height: 100%; border-radius: 99px; }
-  .delta-pos { color: var(--green); font-weight: 700; }
-  .delta-neg { color: var(--red); font-weight: 700; }
-  .delta-zero { color: var(--text-soft); }
   .stat-strip {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
@@ -910,14 +928,6 @@ const HTML_HEAD_SUFFIX: &str = r##"</title>
   }
   .stat-mini .v { font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; }
   .stat-mini .k { font-size: 11.5px; color: var(--text-soft); font-weight: 600; }
-  .filter-bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 12px; }
-  .filter-bar input {
-    border: 1px solid var(--border-strong);
-    border-radius: 7px;
-    padding: 6px 10px;
-    font-size: 12.5px;
-    min-width: 210px;
-  }
   .tooltip {
     position: fixed;
     pointer-events: none;
@@ -946,7 +956,7 @@ const HTML_HEAD_SUFFIX: &str = r##"</title>
   .hidden { display: none !important; }
   @media print {
     body { background: #ffffff; }
-    .controls, .filter-bar, .seg-light { display: none !important; }
+    .controls, .seg-light { display: none !important; }
     section.card, .kpi-card { box-shadow: none; break-inside: avoid; }
   }
 </style>
@@ -963,15 +973,15 @@ const HTML_BODY_AND_SCRIPT: &str = r##"</script>
   const state = {
     mode: "allele",
     entity: "ALL",
-    vafTypeTab: "SPLIT",
-    regionIdx: 0,
+    highlightRegion: null,
     regionVt: "BOTH",
     regionAutoZoom: true,
+    sampleAutoZoom: true,
+    sampleSortKey: "name",
+    sampleSortDir: "asc",
     scatterZoom: false,
     vafShowSnp: true,
-    vafShowIndel: true,
-    triageType: "ALL",
-    triageQuery: ""
+    vafShowIndel: true
   };
 
   const COLORS = {
@@ -1045,14 +1055,6 @@ const HTML_BODY_AND_SCRIPT: &str = r##"</script>
     return `<td class="rate-cell"><div class="rate-bar"><span>${pct.toFixed(2)}%</span><span class="bar-track"><span class="bar-fill" style="width:${pct.toFixed(1)}%;background:${barColor(v)}"></span></span></div></td>`;
   }
 
-  function deltaCell(a, b) {
-    if (a == null || b == null) return `<td class="delta-zero">NA</td>`;
-    const d = (a - b) * 100;
-    const cls = Math.abs(d) < 0.005 ? "delta-zero" : (d > 0 ? "delta-pos" : "delta-neg");
-    const sign = d > 0 ? "+" : "";
-    return `<td class="${cls}">${sign}${d.toFixed(2)} pp</td>`;
-  }
-
   function mmCell(a, b) {
     if (a === 0 && b === 0) return `<td style="color:var(--text-soft)">0</td>`;
     return `<td><span class="tag-mm">${fmtPair(a, b)}</span></td>`;
@@ -1085,9 +1087,11 @@ const HTML_BODY_AND_SCRIPT: &str = r##"</script>
         { k: "F1", v: b.f1, c: COLORS.f1 }
       ];
       const tip = `<b>${esc(title)} &middot; ${esc(labels[i])}</b><br/>` +
-        `Recall: ${fmtPct(b.recall)} (TP_A=${fmtInt(b.tp_a)}, VAF_MM=${fmtInt(b.vaf_mm_a)}, FN=${fmtInt(b.fn)})<br/>` +
-        `Precision: ${fmtPct(b.precision)} (TP_B=${fmtInt(b.tp_b)}, VAF_MM=${fmtInt(b.vaf_mm_b)}, FP=${fmtInt(b.fp)})<br/>` +
-        `F1: ${fmtPct(b.f1)}`;
+        `Recall: <b>${fmtPct(b.recall)}</b> &middot; Precision: <b>${fmtPct(b.precision)}</b> &middot; F1: <b>${fmtPct(b.f1)}</b><br/>` +
+        `TP (A/B): ${fmtPair(b.tp_a, b.tp_b)} &middot; FN: ${fmtInt(b.fn)} &middot; FP: ${fmtInt(b.fp)}<br/>` +
+        `VAF MM (A/B): ${fmtPair(b.vaf_mm_a, b.vaf_mm_b)} &middot; GT MM (A/B): ${fmtPair(b.gt_mm_a, b.gt_mm_b)}<br/>` +
+        `PASS Totals: A=${fmtInt(b.a_total)}, B=${fmtInt(b.b_total)}<br/>` +
+        `Filter Discord: A=PASS/B=Filt=${fmtInt(b.a_pass_b_filt)}, A=Filt/B=PASS=${fmtInt(b.a_filt_b_pass)}`;
 
       metrics.forEach((m, mi) => {
         const x = startX + mi * (barW + gap);
@@ -1229,8 +1233,10 @@ const HTML_BODY_AND_SCRIPT: &str = r##"</script>
     }
 
     // Connector line between each region's SNP and INDEL points
+    const hl = state.highlightRegion;
     pairs.forEach(pr => {
-      svg += `<line x1="${sx(pr.a.r).toFixed(1)}" y1="${sy(pr.a.p).toFixed(1)}" x2="${sx(pr.b.r).toFixed(1)}" y2="${sy(pr.b.p).toFixed(1)}" stroke="${pr.col}" stroke-width="1.5" stroke-dasharray="2,2" opacity="0.55" />`;
+      const dim = hl != null && pr.a.idx !== hl;
+      svg += `<line x1="${sx(pr.a.r).toFixed(1)}" y1="${sy(pr.a.p).toFixed(1)}" x2="${sx(pr.b.r).toFixed(1)}" y2="${sy(pr.b.p).toFixed(1)}" stroke="${pr.col}" stroke-width="${dim ? 1 : 1.7}" stroke-dasharray="2,2" opacity="${dim ? 0.16 : 0.65}" />`;
     });
 
     // Non-overlapping region labels
@@ -1238,6 +1244,7 @@ const HTML_BODY_AND_SCRIPT: &str = r##"</script>
     const labelCandidates = pts.filter(p => vts.length === 1 || p.vt === "SNP" || !pairs.some(pr => pr.a.idx === p.idx));
     labelCandidates.forEach(p => {
       const px = sx(p.r), py = sy(p.p);
+      const dim = hl != null && p.idx !== hl;
       const shortName = p.name.length > 15 ? p.name.slice(0, 14) + "…" : p.name;
       const estW = shortName.length * 6.2 + 6;
       const offsets = [
@@ -1267,31 +1274,34 @@ const HTML_BODY_AND_SCRIPT: &str = r##"</script>
       }
       const lx = Math.max(ox + 4, Math.min(ox + size - 4, px + chosen[0]));
       const ly = Math.max(oy + 12, Math.min(oy + size - 4, py + chosen[1]));
-      svg += `<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="${chosen[2]}" font-size="10.5" font-weight="700" fill="${p.col}" stroke="#ffffff" stroke-width="3" paint-order="stroke" style="pointer-events:none">${esc(shortName)}</text>`;
+      svg += `<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="${chosen[2]}" font-size="10.5" font-weight="700" fill="${p.col}" opacity="${dim ? 0.28 : 1}" stroke="#ffffff" stroke-width="3" paint-order="stroke" style="pointer-events:none">${esc(shortName)}</text>`;
     });
 
     // Plot points (circles for SNP, diamonds for INDEL)
     pts.forEach(p => {
       const cx = sx(p.r), cy = sy(p.p);
-      const isSelected = p.idx === Math.min(state.regionIdx, regions.length - 1);
+      const isHighlighted = hl === p.idx;
+      const dim = hl != null && !isHighlighted;
       const dr = p.gOther.recall != null ? (p.r - p.gOther.recall) * 100 : null;
       const dp = p.gOther.precision != null ? (p.p - p.gOther.precision) * 100 : null;
       const cmpLine = (dr != null && dp != null)
-        ? `<br/>vs. ${otherLabel}: &Delta;R=${dr >= 0 ? "+" : ""}${dr.toFixed(2)} pp, &Delta;P=${dp >= 0 ? "+" : ""}${dp.toFixed(2)} pp`
+        ? `<br/>${otherLabel}: R=${fmtPct(p.gOther.recall)}, P=${fmtPct(p.gOther.precision)} (&Delta;R=${dr >= 0 ? "+" : ""}${dr.toFixed(2)} pp, &Delta;P=${dp >= 0 ? "+" : ""}${dp.toFixed(2)} pp)`
         : "";
       const tip = `<b>${esc(p.name)} (${sideLabel}) &middot; ${p.vt}</b><br/>` +
         `Recall: <b>${fmtPct(p.r)}</b> &middot; Precision: <b>${fmtPct(p.p)}</b> &middot; F1: <b>${fmtPct(p.g.f1)}</b><br/>` +
-        `TP=${fmtPair(p.g.tp_a, p.g.tp_b)}, FN=${fmtInt(p.g.fn)}, FP=${fmtInt(p.g.fp)}, VAF MM=${fmtPair(p.g.vaf_mm_a, p.g.vaf_mm_b)}` +
+        `TP (A/B): ${fmtPair(p.g.tp_a, p.g.tp_b)} &middot; FN: ${fmtInt(p.g.fn)} &middot; FP: ${fmtInt(p.g.fp)} &middot; VAF MM: ${fmtPair(p.g.vaf_mm_a, p.g.vaf_mm_b)}<br/>` +
+        `PASS Totals: A=${fmtInt(p.g.a_total)}, B=${fmtInt(p.g.b_total)} &middot; Filt: A/B=${fmtInt(p.g.a_pass_b_filt)}/${fmtInt(p.g.a_filt_b_pass)}` +
         cmpLine +
-        `<br/><span style="color:#94a3b8">Click point to inspect VAF breakdown below</span>`;
-      const stroke = isSelected ? "#0f172a" : "#ffffff";
-      const sw = isSelected ? 2.2 : 1.5;
+        `<br/><span style="color:#94a3b8">Click to highlight/clear across In &amp; Out plots</span>`;
+      const stroke = isHighlighted ? "#0f172a" : "#ffffff";
+      const sw = isHighlighted ? 2.4 : 1.5;
+      const op = dim ? 0.22 : 0.96;
       if (p.vt === "INDEL") {
-        const r = isSelected ? 7.2 : 6.2;
-        svg += `<polygon points="${cx.toFixed(1)},${(cy - r).toFixed(1)} ${(cx + r).toFixed(1)},${cy.toFixed(1)} ${cx.toFixed(1)},${(cy + r).toFixed(1)} ${(cx - r).toFixed(1)},${cy.toFixed(1)}" fill="${p.col}" stroke="${stroke}" stroke-width="${sw}" style="cursor:pointer" data-ridx="${p.idx}" data-tip="${esc(tip)}" />`;
+        const r = isHighlighted ? 7.6 : 6.2;
+        svg += `<polygon points="${cx.toFixed(1)},${(cy - r).toFixed(1)} ${(cx + r).toFixed(1)},${cy.toFixed(1)} ${cx.toFixed(1)},${(cy + r).toFixed(1)} ${(cx - r).toFixed(1)},${cy.toFixed(1)}" fill="${p.col}" opacity="${op}" stroke="${stroke}" stroke-width="${sw}" style="cursor:pointer" data-ridx="${p.idx}" data-tip="${esc(tip)}" />`;
       } else {
-        const r = isSelected ? 6.6 : 5.6;
-        svg += `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${r}" fill="${p.col}" stroke="${stroke}" stroke-width="${sw}" style="cursor:pointer" data-ridx="${p.idx}" data-tip="${esc(tip)}" />`;
+        const r = isHighlighted ? 7.0 : 5.6;
+        svg += `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${r}" fill="${p.col}" opacity="${op}" stroke="${stroke}" stroke-width="${sw}" style="cursor:pointer" data-ridx="${p.idx}" data-tip="${esc(tip)}" />`;
       }
     });
 
@@ -1452,32 +1462,148 @@ const HTML_BODY_AND_SCRIPT: &str = r##"</script>
     return svg;
   }
 
-  function renderVafTable(title, typeObj, binLabels, hasNa) {
-    const count = hasNa ? binLabels.length : binLabels.length - 1;
-    let html = `<div style="margin-bottom:16px">`;
-    if (title) html += `<h3 style="margin:0 0 8px;font-size:14px;color:var(--text)">${esc(title)}</h3>`;
-    html += `<div class="table-wrap"><table><thead><tr>
-      <th>VAF Bin</th><th>TP (A)</th><th>TP (B)</th><th>FN</th><th>FP</th><th>VAF MM (A/B)</th>
-      <th>Recall</th><th>Precision</th><th>F1</th><th>A=PASS/B=Filt</th><th>A=Filt/B=PASS</th>
-    </tr></thead><tbody>`;
-    const g = typeObj.global;
-    html += `<tr class="row-global">
-      <td>ALL (Global)</td><td>${fmtInt(g.tp_a)}</td><td>${fmtInt(g.tp_b)}</td><td>${fmtInt(g.fn)}</td><td>${fmtInt(g.fp)}</td>
-      ${mmCell(g.vaf_mm_a, g.vaf_mm_b)}
-      ${rateCell(g.recall)}${rateCell(g.precision)}${rateCell(g.f1)}
-      <td>${fmtInt(g.a_pass_b_filt)}</td><td>${fmtInt(g.a_filt_b_pass)}</td>
-    </tr>`;
-    for (let i = 0; i < count; i++) {
-      const b = typeObj.bins[i];
-      html += `<tr>
-        <td><b>${esc(binLabels[i])}</b></td><td>${fmtInt(b.tp_a)}</td><td>${fmtInt(b.tp_b)}</td><td>${fmtInt(b.fn)}</td><td>${fmtInt(b.fp)}</td>
-        ${mmCell(b.vaf_mm_a, b.vaf_mm_b)}
-        ${rateCell(b.recall)}${rateCell(b.precision)}${rateCell(b.f1)}
-        <td>${fmtInt(b.a_pass_b_filt)}</td><td>${fmtInt(b.a_filt_b_pass)}</td>
-      </tr>`;
+  function buildSamplePRScatterSVG(samples, pooled, mode, vt, accentCol) {
+    const pts = [];
+    samples.forEach((s, idx) => {
+      const g = s.overall[mode].types[vt].global;
+      if (g.recall != null && g.precision != null) {
+        pts.push({ idx, name: s.name, r: g.recall, p: g.precision, col: regionColor(idx), g });
+      }
+    });
+    const poolG = pooled.overall[mode].types[vt].global;
+
+    let lo = 0.0, hi = 1.0;
+    if (state.sampleAutoZoom && pts.length > 0) {
+      let minV = 1.0, maxV = 0.0;
+      pts.forEach(pt => {
+        minV = Math.min(minV, pt.r, pt.p);
+        maxV = Math.max(maxV, pt.r, pt.p);
+      });
+      if (poolG.recall != null && poolG.precision != null) {
+        minV = Math.min(minV, poolG.recall, poolG.precision);
+        maxV = Math.max(maxV, poolG.recall, poolG.precision);
+      }
+      const span = Math.max(0.06, maxV - minV);
+      lo = Math.max(0.0, Math.floor((minV - span * 0.22) * 20) / 20);
+      hi = Math.min(1.0, Math.ceil((maxV + span * 0.14) * 20) / 20);
+      if (hi - lo < 0.08) lo = Math.max(0.0, hi - 0.08);
     }
-    html += `</tbody></table></div></div>`;
-    return html;
+
+    const W = 490, H = 370, padL = 58, padR = 26, padT = 18, padB = 48;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const size = Math.min(plotW, plotH);
+    const ox = padL + (plotW - size) / 2;
+    const oy = padT + (plotH - size) / 2;
+    const sx = v => ox + ((v - lo) / (hi - lo)) * size;
+    const sy = v => oy + size - ((v - lo) / (hi - lo)) * size;
+    const clipId = `samp-pr-clip-${vt}`;
+
+    let svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" role="img" aria-label="Per-Sample ${vt} Precision vs Recall">`;
+    svg += `<defs><clipPath id="${clipId}"><rect x="${ox}" y="${oy}" width="${size}" height="${size}" /></clipPath></defs>`;
+    svg += `<rect x="${ox}" y="${oy}" width="${size}" height="${size}" fill="#ffffff" />`;
+
+    const steps = 4;
+    for (let i = 0; i <= steps; i++) {
+      const val = lo + (hi - lo) * (i / steps);
+      const x = sx(val), y = sy(val);
+      svg += `<line x1="${x.toFixed(1)}" y1="${oy}" x2="${x.toFixed(1)}" y2="${oy + size}" stroke="#e2e8f0" stroke-width="1" />`;
+      svg += `<line x1="${ox}" y1="${y.toFixed(1)}" x2="${ox + size}" y2="${y.toFixed(1)}" stroke="#e2e8f0" stroke-width="1" />`;
+      svg += `<text x="${x.toFixed(1)}" y="${(oy + size + 16).toFixed(1)}" text-anchor="middle" font-size="10.5" fill="#64748b">${(val * 100).toFixed(0)}%</text>`;
+      svg += `<text x="${(ox - 8).toFixed(1)}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" font-size="10.5" fill="#64748b">${(val * 100).toFixed(0)}%</text>`;
+    }
+
+    // Iso-F1 contours + pooled crosshair
+    svg += `<g clip-path="url(#${clipId})">`;
+    [0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95].forEach(f1 => {
+      if (f1 <= lo) return;
+      const dPts = [];
+      const rMin = Math.max(lo, f1 / (2 - f1) + 0.001);
+      for (let k = 0; k <= 40; k++) {
+        const r = rMin + (hi - rMin) * (k / 40);
+        const denom = 2 * r - f1;
+        if (denom <= 0.0001) continue;
+        const p = (f1 * r) / denom;
+        if (p >= lo - 0.02 && p <= hi + 0.02) {
+          dPts.push(`${sx(r).toFixed(1)},${sy(p).toFixed(1)}`);
+        }
+      }
+      if (dPts.length >= 2) {
+        svg += `<polyline points="${dPts.join(" ")}" fill="none" stroke="#cbd5e1" stroke-dasharray="3,3" stroke-width="1" />`;
+        const pAtHi = (f1 * hi) / (2 * hi - f1);
+        if (pAtHi >= lo + 0.03 * (hi - lo) && pAtHi <= hi - 0.03 * (hi - lo)) {
+          svg += `<text x="${(ox + size - 4).toFixed(1)}" y="${(sy(pAtHi) - 3).toFixed(1)}" text-anchor="end" font-size="9" fill="#94a3b8">F1=${(f1 * 100).toFixed(0)}%</text>`;
+        }
+      }
+    });
+    if (poolG.recall != null && poolG.recall >= lo && poolG.recall <= hi) {
+      svg += `<line x1="${sx(poolG.recall).toFixed(1)}" y1="${oy}" x2="${sx(poolG.recall).toFixed(1)}" y2="${oy + size}" stroke="${accentCol}" stroke-dasharray="4,4" stroke-width="1.1" opacity="0.5" />`;
+    }
+    if (poolG.precision != null && poolG.precision >= lo && poolG.precision <= hi) {
+      svg += `<line x1="${ox}" y1="${sy(poolG.precision).toFixed(1)}" x2="${ox + size}" y2="${sy(poolG.precision).toFixed(1)}" stroke="${accentCol}" stroke-dasharray="4,4" stroke-width="1.1" opacity="0.5" />`;
+    }
+    svg += `</g>`;
+
+    svg += `<rect x="${ox}" y="${oy}" width="${size}" height="${size}" fill="none" stroke="#cbd5e1" stroke-width="1.2" />`;
+    svg += `<text x="${(ox + size / 2).toFixed(1)}" y="${(oy + size + 35).toFixed(1)}" text-anchor="middle" font-size="11.5" font-weight="600" fill="#334155">${vt} Recall</text>`;
+    svg += `<text x="${(ox - 42).toFixed(1)}" y="${(oy + size / 2).toFixed(1)}" text-anchor="middle" font-size="11.5" font-weight="600" fill="#334155" transform="rotate(-90 ${(ox - 42).toFixed(1)} ${(oy + size / 2).toFixed(1)})">${vt} Precision</text>`;
+
+    if (pts.length === 0) {
+      svg += `<text x="${(ox + size / 2).toFixed(1)}" y="${(oy + size / 2).toFixed(1)}" text-anchor="middle" font-size="12" fill="#64748b">No samples with ${vt} Recall &amp; Precision</text>`;
+      svg += `</svg>`;
+      return svg;
+    }
+
+    // Labels (shown cleanly when <= 20 samples; always visible on hover via highlight class)
+    const placedLabels = [];
+    const showDefaultLbl = pts.length <= 20;
+    pts.forEach(pt => {
+      const px = sx(pt.r), py = sy(pt.p);
+      const shortName = pt.name.length > 16 ? pt.name.slice(0, 15) + "…" : pt.name;
+      const estW = shortName.length * 6.0 + 6;
+      const offsets = [[8, 4, "start"], [-8, 4, "end"], [0, -10, "middle"], [0, 15, "middle"], [8, -9, "start"], [-8, -9, "end"]];
+      let chosen = offsets[0];
+      for (const cand of offsets) {
+        const lx = px + cand[0], ly = py + cand[1];
+        const boxL = cand[2] === "start" ? lx : (cand[2] === "end" ? lx - estW : lx - estW / 2);
+        const boxR = boxL + estW, boxT = ly - 10, boxB = ly + 3;
+        if (boxL < ox + 2 || boxR > ox + size - 2 || boxT < oy + 2 || boxB > oy + size - 2) continue;
+        if (!placedLabels.some(b => !(boxR < b.l || boxL > b.r || boxB < b.t || boxT > b.b))) {
+          chosen = cand;
+          placedLabels.push({ l: boxL, r: boxR, t: boxT, b: boxB });
+          break;
+        }
+      }
+      const lx = Math.max(ox + 4, Math.min(ox + size - 4, px + chosen[0]));
+      const ly = Math.max(oy + 12, Math.min(oy + size - 4, py + chosen[1]));
+      svg += `<text class="sample-lbl${showDefaultLbl ? "" : " lbl-hidden"}" data-sidx="${pt.idx}" x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="${chosen[2]}" font-size="10" font-weight="600" fill="${pt.col}" opacity="${showDefaultLbl ? 0.92 : 0}" stroke="#ffffff" stroke-width="3" paint-order="stroke">${esc(shortName)}</text>`;
+    });
+
+    // Plot sample dots
+    pts.forEach(pt => {
+      const cx = sx(pt.r), cy = sy(pt.p);
+      const tip = `<b>${esc(pt.name)} &middot; ${vt}</b><br/>` +
+        `Recall: <b>${fmtPct(pt.r)}</b> &middot; Precision: <b>${fmtPct(pt.p)}</b> &middot; F1: <b>${fmtPct(pt.g.f1)}</b><br/>` +
+        `TP (A/B): ${fmtPair(pt.g.tp_a, pt.g.tp_b)} &middot; FN: ${fmtInt(pt.g.fn)} &middot; FP: ${fmtInt(pt.g.fp)}<br/>` +
+        `VAF MM (A/B): ${fmtPair(pt.g.vaf_mm_a, pt.g.vaf_mm_b)} &middot; GT MM: ${fmtPair(pt.g.gt_mm_a, pt.g.gt_mm_b)}<br/>` +
+        `PASS Totals: A=${fmtInt(pt.g.a_total)}, B=${fmtInt(pt.g.b_total)} &middot; Filt: A/B=${fmtInt(pt.g.a_pass_b_filt)}/${fmtInt(pt.g.a_filt_b_pass)}`;
+      svg += `<circle class="sample-dot" data-sidx="${pt.idx}" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="5.6" fill="${pt.col}" stroke="#ffffff" stroke-width="1.5" opacity="0.92" data-tip="${esc(tip)}" />`;
+    });
+
+    svg += `</svg>`;
+    return svg;
+  }
+
+  function sampleSortVal(s, key, mode) {
+    if (key === "name") return s.name.toLowerCase();
+    const snp = s.overall[mode].types.SNP.global;
+    const ind = s.overall[mode].types.INDEL.global;
+    const map = {
+      snp_tp: snp.tp_a, snp_fn: snp.fn, snp_fp: snp.fp, snp_mm: snp.vaf_mm_a,
+      snp_r: snp.recall, snp_p: snp.precision, snp_f1: snp.f1,
+      ind_tp: ind.tp_a, ind_fn: ind.fn, ind_fp: ind.fp, ind_mm: ind.vaf_mm_a,
+      ind_r: ind.recall, ind_p: ind.precision, ind_f1: ind.f1
+    };
+    return map[key];
   }
 
   function renderKpiCard(title, badge, accent, g, conc) {
@@ -1543,20 +1669,15 @@ const HTML_BODY_AND_SCRIPT: &str = r##"</script>
       ${renderKpiCard("All Variants", modeLabel, "#4f46e5", grid.types.ALL.global, ent.concordance.ALL)}
     </div>`;
 
-    // Section 1: VAF-Stratified Charts & Tables
-    const extraTypes = Object.keys(grid.types).filter(k => k !== "ALL" && k !== "SNP" && k !== "INDEL");
+    // Section 1: VAF-Stratified Performance Charts (full tabular breakdown is in <prefix>.report.tsv)
     html += `<section class="card">
       <div class="sec-head">
         <div>
           <h2>Performance by VAF Bin (SNP &amp; INDEL)</h2>
-          <p class="sec-sub">Bin-edge wiggle (±${esc(wiggleStr)}) credits cross-boundary matched variants as TP in truth's bin (Recall) and query's bin (Precision). Outside-wiggle matches are tracked separately as <b>VAF MM</b>.</p>
-        </div>
-        <div class="seg-light">
-          <button data-vtab="SPLIT" class="${state.vafTypeTab === "SPLIT" ? "active" : ""}">SNP &amp; INDEL</button>
-          <button data-vtab="ALL" class="${state.vafTypeTab === "ALL" ? "active" : ""}">ALL${extraTypes.length ? " + " + extraTypes.join("/") : ""}</button>
+          <p class="sec-sub">Bin-edge wiggle (&plusmn;${esc(wiggleStr)}) credits cross-boundary matched variants as TP in truth's bin (Recall) and query's bin (Precision). Hover any bar for full TP/FN/FP, VAF mismatch, and filter counts; full tabular breakdown is written to <code>.report.tsv</code>.</p>
         </div>
       </div>
-      <div class="two-col" style="margin-bottom:18px">
+      <div class="two-col">
         <div class="chart-box">
           <div class="chart-title">
             <span>SNP — Recall, Precision &amp; F1 by VAF</span>
@@ -1579,29 +1700,17 @@ const HTML_BODY_AND_SCRIPT: &str = r##"</script>
           </div>
           ${buildVafChartSVG("INDEL", grid.types.INDEL, binLabels, grid.has_na)}
         </div>
-      </div>`;
+      </div>
+    </section>`;
 
-    if (state.vafTypeTab === "SPLIT") {
-      html += renderVafTable("SNP — VAF Breakdown", grid.types.SNP, binLabels, grid.has_na);
-      html += renderVafTable("INDEL — VAF Breakdown", grid.types.INDEL, binLabels, grid.has_na);
-    } else {
-      html += renderVafTable("ALL Variants — VAF Breakdown", grid.types.ALL, binLabels, grid.has_na);
-      extraTypes.forEach(et => {
-        html += renderVafTable(`${et} — VAF Breakdown`, grid.types[et], binLabels, grid.has_na);
-      });
-    }
-    html += `</section>`;
-
-    // Section 2: Region Stratification (In vs Out)
+    // Section 2: Region Stratification (Precision vs. Recall — In-Region & Out-of-Region)
     if (ent.regions.length > 0) {
-      const selIdx = Math.min(state.regionIdx, ent.regions.length - 1);
-      const selReg = ent.regions[selIdx];
       const prBounds = computeRegionPRBounds(ent.regions, state.mode);
       html += `<section class="card">
         <div class="sec-head">
           <div>
             <h2>Region Stratification — Precision vs. Recall (In-Region &amp; Out-of-Region)</h2>
-            <p class="sec-sub">Left: performance <b>inside</b> each region. Right: performance <b>outside</b> each region (shared axis scale + iso-F1 contours and overall baseline crosshair). Click any region chip or point to inspect its VAF breakdown below.</p>
+            <p class="sec-sub">Left: performance <b>inside</b> each region. Right: performance <b>outside</b> each region (shared axis scale + iso-F1 contours and overall baseline crosshair). Hover any point for full counts and &Delta;(In &minus; Out), or click a region chip/point to highlight it across both plots; full region &times; VAF tables are in <code>.report.tsv</code>.</p>
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
             <div class="seg-light">
@@ -1616,10 +1725,11 @@ const HTML_BODY_AND_SCRIPT: &str = r##"</script>
           </div>
         </div>
         <div class="reg-legend">
-          ${ent.regions.map((r, i) => `<button class="reg-chip ${i === selIdx ? "active" : ""}" data-ridx="${i}"><span class="dot" style="background:${regionColor(i)}"></span>${esc(r.name)}</button>`).join("")}
+          ${ent.regions.map((r, i) => `<button class="reg-chip ${state.highlightRegion === i ? "active" : ""}" data-ridx="${i}"><span class="dot" style="background:${regionColor(i)}"></span>${esc(r.name)}</button>`).join("")}
+          ${state.highlightRegion != null ? `<button class="reg-chip" data-rclear="true" style="border-style:dashed;color:var(--text-muted)">Clear highlight</button>` : ""}
           <span style="margin-left:auto;font-size:12px;color:var(--text-soft);font-weight:600">&#9679; SNP &nbsp;&nbsp; &#9670; INDEL &nbsp;&nbsp; &#8213; Overall baseline</span>
         </div>
-        <div class="two-col" style="margin-bottom:18px">
+        <div class="two-col">
           <div class="chart-box">
             <div class="chart-title">
               <span>IN-Region — Precision vs. Recall</span>
@@ -1635,46 +1745,7 @@ const HTML_BODY_AND_SCRIPT: &str = r##"</script>
             ${buildRegionPRScatterSVG(ent.regions, grid, state.mode, "outside", "Out-of-Region", prBounds)}
           </div>
         </div>
-        <div class="table-wrap" style="margin-bottom:18px"><table><thead><tr>
-          <th>Region</th><th>Type</th>
-          <th>In TP (A/B)</th><th>In FN</th><th>In FP</th><th>In VAF MM</th><th>In Recall</th><th>In Prec</th>
-          <th>Out TP (A/B)</th><th>Out FN</th><th>Out FP</th><th>Out VAF MM</th><th>Out Recall</th><th>Out Prec</th>
-          <th>&Delta; Recall (In&minus;Out)</th><th>&Delta; Prec (In&minus;Out)</th>
-        </tr></thead><tbody>`;
-      ent.regions.forEach((reg, idx) => {
-        const col = regionColor(idx);
-        ["SNP", "INDEL", "ALL"].forEach(vt => {
-          const gi = reg.inside[state.mode].types[vt].global;
-          const go = reg.outside[state.mode].types[vt].global;
-          html += `<tr class="${vt === "ALL" ? "row-global" : ""}">
-            <td><span style="display:inline-flex;align-items:center;gap:6px"><span style="width:8px;height:8px;border-radius:50%;background:${col};display:inline-block"></span><b>${esc(reg.name)}</b></span></td><td>${vt}</td>
-            <td>${fmtPair(gi.tp_a, gi.tp_b)}</td><td>${fmtInt(gi.fn)}</td><td>${fmtInt(gi.fp)}</td>${mmCell(gi.vaf_mm_a, gi.vaf_mm_b)}
-            ${rateCell(gi.recall)}${rateCell(gi.precision)}
-            <td>${fmtPair(go.tp_a, go.tp_b)}</td><td>${fmtInt(go.fn)}</td><td>${fmtInt(go.fp)}</td>${mmCell(go.vaf_mm_a, go.vaf_mm_b)}
-            ${rateCell(go.recall)}${rateCell(go.precision)}
-            ${deltaCell(gi.recall, go.recall)}${deltaCell(gi.precision, go.precision)}
-          </tr>`;
-        });
-      });
-      html += `</tbody></table></div>`;
-
-      // Per-region VAF detail tabs
-      html += `<div class="sec-head" style="margin-top:8px">
-        <h3 style="margin:0;font-size:15px">Detailed VAF Breakdown for Region: <code>${esc(selReg.name)}</code> <span style="font-weight:400;color:var(--text-soft);font-size:12px">(${esc(selReg.spec)})</span></h3>
-        ${ent.regions.length > 1 ? `<div class="seg-light">${ent.regions.map((r, i) => `<button data-ridx="${i}" class="${i === selIdx ? "active" : ""}">${esc(r.name)}</button>`).join("")}</div>` : ""}
-      </div>`;
-      const regIn = selReg.inside[state.mode];
-      const regOut = selReg.outside[state.mode];
-      html += `<div class="two-col">
-        <div>
-          ${renderVafTable("IN-Region — SNP", regIn.types.SNP, binLabels, regIn.has_na)}
-          ${renderVafTable("IN-Region — INDEL", regIn.types.INDEL, binLabels, regIn.has_na)}
-        </div>
-        <div>
-          ${renderVafTable("OUT-of-Region — SNP", regOut.types.SNP, binLabels, regOut.has_na)}
-          ${renderVafTable("OUT-of-Region — INDEL", regOut.types.INDEL, binLabels, regOut.has_na)}
-        </div>
-      </div></section>`;
+      </section>`;
     }
 
     // Section 3: VAF Concordance & Joint Scatter Plot with Marginal FN / FP Histograms
@@ -1740,82 +1811,85 @@ const HTML_BODY_AND_SCRIPT: &str = r##"</script>
                 </tr>`;
               }).join("")}
             </tbody></table></div>
-            <p class="sec-sub" style="margin-top:12px">Scatter plots up to 2,500 concordant calls (deterministic reservoir sample) plus up to 1,500 VAF-mismatched calls (&#9679; SNP, &#9670; INDEL). Marginal FN and FP histograms and all concordance metrics are exact across all variants.</p>
+            <p class="sec-sub" style="margin-top:12px">Scatter plots up to 2,500 concordant calls (deterministic reservoir sample) plus up to 1,500 VAF-mismatched calls (&#9679; SNP, &#9670; INDEL). Marginal FN and FP histograms and all concordance metrics are exact across all variants. Full list of VAF-mismatched variants is written to <code>.vaf_mismatches.tsv</code>.</p>
           </div>
         </div>
       </section>`;
     }
 
-    // Section 4: VAF Mismatch Triage Table
-    if (DATA.mismatches.length > 0) {
-      const q = state.triageQuery.trim().toLowerCase();
-      const filtered = DATA.mismatches.filter(m => {
-        if (state.entity !== "ALL" && m.sample !== state.entity) return false;
-        if (state.triageType !== "ALL" && m.type !== state.triageType) return false;
-        if (!q) return true;
-        return `${m.sample} ${m.chrom}:${m.pos} ${m.ref}>${m.alt} ${m.a_bin} ${m.b_bin} ${m.regions.join(" ")}`.toLowerCase().includes(q);
-      });
-      html += `<section class="card">
-        <div class="sec-head">
-          <div>
-            <h2>VAF Mismatch Triage</h2>
-            <p class="sec-sub">Matched variants whose Truth and Query VAFs fell outside bin-edge wiggle (sorted by |&Delta;VAF|, top ${DATA.mismatches.length} shown).</p>
-          </div>
-        </div>
-        <div class="filter-bar">
-          <div class="seg-light">
-            ${["ALL", "SNP", "INDEL"].map(t => `<button data-ttype="${t}" class="${state.triageType === t ? "active" : ""}">${t}</button>`).join("")}
-          </div>
-          <input type="text" id="triageSearch" placeholder="Filter chrom, sample, bin, region…" value="${esc(state.triageQuery)}" />
-          <span style="font-size:12px;color:var(--text-soft)">Showing ${filtered.length} variant${filtered.length === 1 ? "" : "s"}</span>
-        </div>
-        <div class="table-wrap"><table><thead><tr>
-          <th>Variant</th><th>Sample</th><th>Type</th><th>Category</th><th>Truth VAF (Bin)</th><th>Query VAF (Bin)</th><th>&Delta;VAF (B&minus;A)</th><th>DP (A/B)</th>${DATA.pooled.regions.length ? "<th>Regions (In)</th>" : ""}
-        </tr></thead><tbody>
-          ${filtered.slice(0, 150).map(m => {
-            const d = m.b_vaf - m.a_vaf;
-            const refAlt = (m.ref.length > 10 ? m.ref.slice(0, 9) + "…" : m.ref) + ">" + (m.alt.length > 10 ? m.alt.slice(0, 9) + "…" : m.alt);
-            return `<tr>
-              <td><code>${esc(m.chrom)}:${m.pos} ${esc(refAlt)}</code></td>
-              <td>${esc(m.sample)}</td><td>${m.type}</td><td><code>${esc(m.cat)}</code></td>
-              <td>${m.a_vaf.toFixed(4)} <span style="color:var(--text-soft)">(${esc(m.a_bin)})</span></td>
-              <td>${m.b_vaf.toFixed(4)} <span style="color:var(--text-soft)">(${esc(m.b_bin)})</span></td>
-              <td class="${d >= 0 ? "delta-pos" : "delta-neg"}">${d >= 0 ? "+" : ""}${d.toFixed(4)}</td>
-              <td>${m.a_dp == null ? "." : m.a_dp} / ${m.b_dp == null ? "." : m.b_dp}</td>
-              ${DATA.pooled.regions.length ? `<td>${m.regions.length ? esc(m.regions.join(", ")) : '<span style="color:var(--text-soft)">out</span>'}</td>` : ""}
-            </tr>`;
-          }).join("")}
-        </tbody></table></div>
-      </section>`;
-    }
-
-    // Section 5: Per-Sample Breakdown (when >1 input)
+    // Section 4: Per-Sample Breakdown (when >1 input): SNP & INDEL P-vs-R scatter plots + linked sortable table
     if (DATA.samples.length > 1) {
-      html += `<section class="card">
+      const sortArrow = k => state.sampleSortKey === k ? `<span class="sort-arrow">${state.sampleSortDir === "asc" ? "&#9650;" : "&#9660;"}</span>` : `<span class="sort-arrow" style="opacity:0.28">&#8693;</span>`;
+      const indexedSamples = DATA.samples.map((s, idx) => ({ s, idx }));
+      indexedSamples.sort((a, b) => {
+        const va = sampleSortVal(a.s, state.sampleSortKey, state.mode);
+        const vb = sampleSortVal(b.s, state.sampleSortKey, state.mode);
+        const dir = state.sampleSortDir === "asc" ? 1 : -1;
+        if (va == null && vb == null) return 0;
+        if (va == null) return 1;
+        if (vb == null) return -1;
+        if (typeof va === "string") return va.localeCompare(vb) * dir;
+        return (va - vb) * dir;
+      });
+      const poolSnp = DATA.pooled.overall[state.mode].types.SNP.global;
+      const poolInd = DATA.pooled.overall[state.mode].types.INDEL.global;
+      const cols = [
+        ["name", "Sample"],
+        ["snp_tp", "SNP TP"], ["snp_fn", "SNP FN"], ["snp_fp", "SNP FP"], ["snp_mm", "SNP VAF MM"],
+        ["snp_r", "SNP Recall"], ["snp_p", "SNP Prec"], ["snp_f1", "SNP F1"],
+        ["ind_tp", "INDEL TP"], ["ind_fn", "INDEL FN"], ["ind_fp", "INDEL FP"], ["ind_mm", "INDEL VAF MM"],
+        ["ind_r", "INDEL Recall"], ["ind_p", "INDEL Prec"], ["ind_f1", "INDEL F1"]
+      ];
+
+      html += `<section class="card" id="perSampleCard">
         <div class="sec-head">
           <div>
             <h2>Per-Sample Breakdown (${esc(modeLabel)})</h2>
-            <p class="sec-sub">Pooled micro-average plus individual input file performance across SNP and INDEL.</p>
+            <p class="sec-sub">Each dot is one sample (dashed crosshair = pooled average). Hover a table row or dot to highlight that sample across both plots and the table; click any column header to sort.</p>
+          </div>
+          <div class="seg-light">
+            <button data-szoom="true" class="${state.sampleAutoZoom ? "active" : ""}">Auto-Zoom</button>
+            <button data-szoom="false" class="${!state.sampleAutoZoom ? "active" : ""}">0–100%</button>
+          </div>
+        </div>
+        <div class="two-col" style="margin-bottom:18px">
+          <div class="chart-box">
+            <div class="chart-title">
+              <span>SNP — Per-Sample Precision vs. Recall</span>
+              <span style="font-size:11.5px;color:var(--text-soft);font-weight:600">Crosshair = Pooled</span>
+            </div>
+            ${buildSamplePRScatterSVG(DATA.samples, DATA.pooled, state.mode, "SNP", "#0f766e")}
+          </div>
+          <div class="chart-box">
+            <div class="chart-title">
+              <span>INDEL — Per-Sample Precision vs. Recall</span>
+              <span style="font-size:11.5px;color:var(--text-soft);font-weight:600">Crosshair = Pooled</span>
+            </div>
+            ${buildSamplePRScatterSVG(DATA.samples, DATA.pooled, state.mode, "INDEL", "#2563eb")}
           </div>
         </div>
         <div class="table-wrap"><table><thead><tr>
-          <th>Sample</th>
-          <th>SNP TP</th><th>SNP FN</th><th>SNP FP</th><th>SNP VAF MM</th><th>SNP Recall</th><th>SNP Prec</th><th>SNP F1</th>
-          <th>INDEL TP</th><th>INDEL FN</th><th>INDEL FP</th><th>INDEL VAF MM</th><th>INDEL Recall</th><th>INDEL Prec</th><th>INDEL F1</th>
-        </tr></thead><tbody>`;
-      const rows = [DATA.pooled, ...DATA.samples];
-      rows.forEach((s, idx) => {
-        const snp = s.overall[state.mode].types.SNP.global;
-        const ind = s.overall[state.mode].types.INDEL.global;
-        html += `<tr class="${idx === 0 ? "row-global" : ""}">
-          <td><b>${idx === 0 ? "ALL (Pooled)" : esc(s.name)}</b></td>
-          <td>${fmtPair(snp.tp_a, snp.tp_b)}</td><td>${fmtInt(snp.fn)}</td><td>${fmtInt(snp.fp)}</td>${mmCell(snp.vaf_mm_a, snp.vaf_mm_b)}
-          ${rateCell(snp.recall)}${rateCell(snp.precision)}${rateCell(snp.f1)}
-          <td>${fmtPair(ind.tp_a, ind.tp_b)}</td><td>${fmtInt(ind.fn)}</td><td>${fmtInt(ind.fp)}</td>${mmCell(ind.vaf_mm_a, ind.vaf_mm_b)}
-          ${rateCell(ind.recall)}${rateCell(ind.precision)}${rateCell(ind.f1)}
-        </tr>`;
-      });
-      html += `</tbody></table></div></section>`;
+          ${cols.map(([k, lbl]) => `<th class="sortable" data-sort="${k}">${lbl}${sortArrow(k)}</th>`).join("")}
+        </tr></thead><tbody>
+          <tr class="row-global">
+            <td><b>ALL (Pooled)</b></td>
+            <td>${fmtPair(poolSnp.tp_a, poolSnp.tp_b)}</td><td>${fmtInt(poolSnp.fn)}</td><td>${fmtInt(poolSnp.fp)}</td>${mmCell(poolSnp.vaf_mm_a, poolSnp.vaf_mm_b)}
+            ${rateCell(poolSnp.recall)}${rateCell(poolSnp.precision)}${rateCell(poolSnp.f1)}
+            <td>${fmtPair(poolInd.tp_a, poolInd.tp_b)}</td><td>${fmtInt(poolInd.fn)}</td><td>${fmtInt(poolInd.fp)}</td>${mmCell(poolInd.vaf_mm_a, poolInd.vaf_mm_b)}
+            ${rateCell(poolInd.recall)}${rateCell(poolInd.precision)}${rateCell(poolInd.f1)}
+          </tr>
+          ${indexedSamples.map(({ s, idx }) => {
+            const snp = s.overall[state.mode].types.SNP.global;
+            const ind = s.overall[state.mode].types.INDEL.global;
+            return `<tr class="sample-row" data-sidx="${idx}">
+              <td><span style="display:inline-flex;align-items:center;gap:6px"><span style="width:8px;height:8px;border-radius:50%;background:${regionColor(idx)};display:inline-block"></span><b>${esc(s.name)}</b></span></td>
+              <td>${fmtPair(snp.tp_a, snp.tp_b)}</td><td>${fmtInt(snp.fn)}</td><td>${fmtInt(snp.fp)}</td>${mmCell(snp.vaf_mm_a, snp.vaf_mm_b)}
+              ${rateCell(snp.recall)}${rateCell(snp.precision)}${rateCell(snp.f1)}
+              <td>${fmtPair(ind.tp_a, ind.tp_b)}</td><td>${fmtInt(ind.fn)}</td><td>${fmtInt(ind.fp)}</td>${mmCell(ind.vaf_mm_a, ind.vaf_mm_b)}
+              ${rateCell(ind.recall)}${rateCell(ind.precision)}${rateCell(ind.f1)}
+            </tr>`;
+          }).join("")}
+        </tbody></table></div></section>`;
     }
 
     // Section 6: Methodology & Definitions
@@ -1844,11 +1918,15 @@ const HTML_BODY_AND_SCRIPT: &str = r##"</script>
     app.querySelectorAll("[data-mode]").forEach(btn => {
       btn.addEventListener("click", () => { state.mode = btn.dataset.mode; render(); });
     });
-    app.querySelectorAll("[data-vtab]").forEach(btn => {
-      btn.addEventListener("click", () => { state.vafTypeTab = btn.dataset.vtab; render(); });
-    });
     app.querySelectorAll("[data-ridx]").forEach(btn => {
-      btn.addEventListener("click", () => { state.regionIdx = Number(btn.dataset.ridx); render(); });
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.ridx);
+        state.highlightRegion = state.highlightRegion === idx ? null : idx;
+        render();
+      });
+    });
+    app.querySelectorAll("[data-rclear]").forEach(btn => {
+      btn.addEventListener("click", () => { state.highlightRegion = null; render(); });
     });
     app.querySelectorAll("[data-rvt]").forEach(btn => {
       btn.addEventListener("click", () => { state.regionVt = btn.dataset.rvt; render(); });
@@ -1856,6 +1934,56 @@ const HTML_BODY_AND_SCRIPT: &str = r##"</script>
     app.querySelectorAll("[data-rzoom]").forEach(btn => {
       btn.addEventListener("click", () => { state.regionAutoZoom = btn.dataset.rzoom === "true"; render(); });
     });
+    app.querySelectorAll("[data-szoom]").forEach(btn => {
+      btn.addEventListener("click", () => { state.sampleAutoZoom = btn.dataset.szoom === "true"; render(); });
+    });
+    app.querySelectorAll("[data-sort]").forEach(th => {
+      th.addEventListener("click", () => {
+        const k = th.dataset.sort;
+        if (state.sampleSortKey === k) {
+          state.sampleSortDir = state.sampleSortDir === "asc" ? "desc" : "asc";
+        } else {
+          state.sampleSortKey = k;
+          state.sampleSortDir = k === "name" ? "asc" : "desc";
+        }
+        render();
+      });
+    });
+
+    // Linked hover highlight between per-sample table rows and SNP/INDEL scatter dots
+    const psCard = document.getElementById("perSampleCard");
+    if (psCard) {
+      const dots = psCard.querySelectorAll(".sample-dot");
+      const lbls = psCard.querySelectorAll(".sample-lbl");
+      const rows = psCard.querySelectorAll("tr.sample-row");
+      const setHighlight = activeIdx => {
+        dots.forEach(d => {
+          const match = activeIdx != null && Number(d.dataset.sidx) === activeIdx;
+          d.classList.toggle("hl-focus", match);
+          d.classList.toggle("hl-dim", activeIdx != null && !match);
+          d.setAttribute("r", match ? "8.2" : "5.6");
+        });
+        lbls.forEach(l => {
+          const match = activeIdx != null && Number(l.dataset.sidx) === activeIdx;
+          l.classList.toggle("hl-focus", match);
+          l.classList.toggle("hl-dim", activeIdx != null && !match);
+        });
+        rows.forEach(r => {
+          const match = activeIdx != null && Number(r.dataset.sidx) === activeIdx;
+          r.classList.toggle("hl-row", match);
+        });
+      };
+      rows.forEach(r => {
+        const idx = Number(r.dataset.sidx);
+        r.addEventListener("mouseenter", () => setHighlight(idx));
+        r.addEventListener("mouseleave", () => setHighlight(null));
+      });
+      dots.forEach(d => {
+        const idx = Number(d.dataset.sidx);
+        d.addEventListener("mouseenter", () => setHighlight(idx));
+        d.addEventListener("mouseleave", () => setHighlight(null));
+      });
+    }
     app.querySelectorAll("[data-zoom]").forEach(btn => {
       btn.addEventListener("click", () => { state.scatterZoom = btn.dataset.zoom === "true"; render(); });
     });
@@ -1866,22 +1994,9 @@ const HTML_BODY_AND_SCRIPT: &str = r##"</script>
         render();
       });
     });
-    app.querySelectorAll("[data-ttype]").forEach(btn => {
-      btn.addEventListener("click", () => { state.triageType = btn.dataset.ttype; render(); });
-    });
     const sampleSel = document.getElementById("sampleSelect");
     if (sampleSel) {
       sampleSel.addEventListener("change", e => { state.entity = e.target.value; render(); });
-    }
-    const searchEl = document.getElementById("triageSearch");
-    if (searchEl) {
-      searchEl.addEventListener("input", e => {
-        const pos = e.target.selectionStart;
-        state.triageQuery = e.target.value;
-        render();
-        const next = document.getElementById("triageSearch");
-        if (next) { next.focus(); next.setSelectionRange(pos, pos); }
-      });
     }
 
     // Bind SVG tooltips

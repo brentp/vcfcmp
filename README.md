@@ -29,7 +29,7 @@ vcfcmp snpindel \
 
 ### Aggregated VAF & Region Report
 
-Aggregate one or more `snpindel` `*.variants.tsv` files into a self-contained interactive HTML report (`<prefix>.report.html`) and tidy TSV (`<prefix>.report.tsv`) stratified by variant type (SNP / INDEL), VAF bins (with bin-edge wiggle `min(0.2, 0.25 * edge)` and separate VAF-mismatch tracking), and in/out of one or more named region sets:
+Aggregate one or more `snpindel` `*.variants.tsv` files into a self-contained interactive HTML report (`<prefix>.report.html`), tidy stratified TSV (`<prefix>.report.tsv`), and VAF-mismatch TSV (`<prefix>.vaf_mismatches.tsv`) partitioned by variant type (SNP / INDEL), VAF bins (with bin-edge wiggle `min(0.2, 0.25 * edge)` and separate VAF-mismatch tracking), and in/out of one or more named region sets:
 
 ```bash
 vcfcmp report \
