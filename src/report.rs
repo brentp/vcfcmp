@@ -9,10 +9,13 @@ use crate::cli::SnpIndelArgs;
 use crate::compare::{Category, ComparisonResult, ContingencyCounts, SidePair, TiTvCounts};
 use crate::haplotype::HaplotypeSummary;
 use crate::reader::{ReadStats, SampleMode};
+use crate::vaf::{VafSpec, format_vaf};
 
 pub struct ReportMetadata<'a> {
     pub args: &'a SnpIndelArgs,
     pub sample_mode: &'a SampleMode,
+    pub vaf_a: &'a VafSpec,
+    pub vaf_b: &'a VafSpec,
     pub a_stats: &'a ReadStats,
     pub b_stats: &'a ReadStats,
 }
@@ -111,6 +114,18 @@ pub fn format_summary_md(result: &ComparisonResult, meta: &ReportMetadata<'_>) -
     );
     if let Some(ref reg) = meta.args.region {
         let _ = writeln!(s, "- **Region:** `{reg}`");
+    }
+    if *meta.vaf_a != VafSpec::Auto || *meta.vaf_b != VafSpec::Auto {
+        if meta.vaf_a == meta.vaf_b {
+            let _ = writeln!(s, "- **VAF discovery:** {}", meta.vaf_a.describe());
+        } else {
+            let _ = writeln!(
+                s,
+                "- **VAF discovery:** A={}, B={}",
+                meta.vaf_a.describe(),
+                meta.vaf_b.describe()
+            );
+        }
     }
     if meta.args.overlap_slop > 0 {
         let _ = writeln!(s, "- **Overlap slop:** {} bp", meta.args.overlap_slop);
@@ -374,13 +389,13 @@ pub fn format_summary_md(result: &ComparisonResult, meta: &ReportMetadata<'_>) -
     if meta.args.include_filtered {
         let _ = writeln!(
             s,
-            "- `{}.variants.tsv` includes every non-shared variant, including filtered-only/both-filtered rows (`--include-filtered`).",
+            "- `{}.variants.tsv` includes all evaluated variants (`shared_pass`, PASS-involved discrepancies, haplotype-reconciled rows, and filtered-only/both-filtered rows via `--include-filtered`).",
             meta.args.prefix
         );
     } else {
         let _ = writeln!(
             s,
-            "- `{}.variants.tsv` lists all PASS-involved discrepancies and haplotype-reconciled rows (`hap_*`). Pass `--include-filtered` to also emit filtered-only/both-filtered rows.",
+            "- `{}.variants.tsv` includes all `shared_pass` true positives, PASS-involved discrepancies, and haplotype-reconciled rows (`hap_*`). Pass `--include-filtered` to also emit filtered-only/both-filtered rows.",
             meta.args.prefix
         );
     }
@@ -544,9 +559,12 @@ pub fn write_variants_tsv(
         "b_gt",
         "a_dp",
         "a_gq",
+        "a_vaf",
         "b_dp",
         "b_gq",
+        "b_vaf",
         "overlapping_other",
+        "hap_group",
         "dist_to_homopolymer",
     ];
     if has_region {
@@ -572,7 +590,7 @@ pub fn write_variants_tsv(
 
         write!(
             w,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             v.chrom,
             v.key.pos_1based(),
             v.key.ref_allele,
@@ -585,9 +603,16 @@ pub fn write_variants_tsv(
             opt_to_string(v.b.as_ref().map(|s| &s.gt)),
             opt_to_string(v.a.as_ref().and_then(|s| s.dp)),
             opt_to_string(v.a.as_ref().and_then(|s| s.gq)),
+            v.a.as_ref()
+                .and_then(|s| s.vaf)
+                .map_or_else(|| ".".to_string(), format_vaf),
             opt_to_string(v.b.as_ref().and_then(|s| s.dp)),
             opt_to_string(v.b.as_ref().and_then(|s| s.gq)),
+            v.b.as_ref()
+                .and_then(|s| s.vaf)
+                .map_or_else(|| ".".to_string(), format_vaf),
             ov,
+            opt_to_string(v.hap_group),
             opt_to_string(v.dist_to_homopolymer),
         )?;
 

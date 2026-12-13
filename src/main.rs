@@ -1,11 +1,14 @@
+mod aggregate;
 mod cli;
 mod compare;
 mod haplotype;
 mod homopolymer;
+mod html_report;
 mod reader;
 mod reference;
 mod region;
 mod report;
+mod vaf;
 mod vep;
 mod variant;
 
@@ -14,23 +17,46 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::Parser;
 
-use crate::cli::{Cli, Commands, SnpIndelArgs};
+use crate::aggregate::{VafBins, aggregate_tsv_files, resolve_inputs};
+use crate::cli::{Cli, Commands, ReportArgs, SnpIndelArgs};
 use crate::compare::{CompareOptions, ComparisonResult, compare_contig, finalize_haplotype_report};
+use crate::html_report::{format_stdout_summary, write_aggregate_html, write_aggregate_tsv};
 use crate::reader::{
     ObservedContigs, SampleMode, VcfSource, resolve_sample_mode, contig_length_mismatches,
     validate_contigs,
 };
 use crate::reference::Reference;
-use crate::region::RegionSet;
+use crate::region::{RegionIndex, RegionSet};
 use crate::report::{ReportMetadata, format_summary_md, write_summary_md, write_variants_tsv};
+use crate::vaf::VafSpec;
 use crate::vep::{VepConfig, annotate_discordant, run_embedded_vep_cli};
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Snpindel(args) => run_snpindel(*args),
+        Commands::Report(args) => run_report(*args),
         Commands::Vep(vep_args) => run_embedded_vep_cli(&vep_args),
     }
+}
+
+fn run_report(args: ReportArgs) -> Result<()> {
+    let vaf_bins = VafBins::parse_edges(&args.vaf_bins, args.vaf_wiggle_frac, args.vaf_wiggle_max)?;
+    let inputs = resolve_inputs(&args.inputs)?;
+    let regions = RegionIndex::from_specs(&args.regions, args.max_region_labels as usize)?;
+
+    let report = aggregate_tsv_files(args.title, &inputs, &regions, vaf_bins)?;
+    for w in &report.warnings {
+        eprintln!("Warning: {w}");
+    }
+
+    let html_path = PathBuf::from(format!("{}.report.html", args.prefix));
+    let tsv_path = PathBuf::from(format!("{}.report.tsv", args.prefix));
+    write_aggregate_tsv(&tsv_path, &report)?;
+    write_aggregate_html(&html_path, &report)?;
+
+    print!("{}", format_stdout_summary(&report, &html_path, &tsv_path));
+    Ok(())
 }
 
 fn run_snpindel(args: SnpIndelArgs) -> Result<()> {
@@ -52,13 +78,23 @@ fn run_snpindel(args: SnpIndelArgs) -> Result<()> {
         None
     };
 
+    // Parse --vaf / --vaf-a / --vaf-b up front so invalid specs fail fast.
+    let vaf_a = match args.vaf_a.as_deref().or(args.vaf.as_deref()) {
+        Some(spec) => VafSpec::parse(spec)?,
+        None => VafSpec::Auto,
+    };
+    let vaf_b = match args.vaf_b.as_deref().or(args.vaf.as_deref()) {
+        Some(spec) => VafSpec::parse(spec)?,
+        None => VafSpec::Auto,
+    };
+
     // Open and index the reference FASTA up front (guarantees the .fai exists before the
     // optional parallel `bcftools norm` runs).
     let reference = Reference::open(&args.fasta)?;
 
     // Open both VCF/VCF.GZ/BCF sources (with optional bcftools norm pipe).
-    let mut a_src = VcfSource::open(&args.a_vcf, args.normalize, &args.fasta)?;
-    let mut b_src = VcfSource::open(&args.b_vcf, args.normalize, &args.fasta)?;
+    let mut a_src = VcfSource::open(&args.a_vcf, args.normalize, &args.fasta, vaf_a.clone())?;
+    let mut b_src = VcfSource::open(&args.b_vcf, args.normalize, &args.fasta, vaf_b.clone())?;
 
     let region_contigs: Option<Vec<String>> = regions
         .as_ref()
@@ -161,6 +197,8 @@ fn run_snpindel(args: SnpIndelArgs) -> Result<()> {
     let meta = ReportMetadata {
         args: &args,
         sample_mode: &sample_mode,
+        vaf_a: &vaf_a,
+        vaf_b: &vaf_b,
         a_stats: &a_src.stats,
         b_stats: &b_src.stats,
     };

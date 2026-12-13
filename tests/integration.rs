@@ -161,11 +161,18 @@ chr1\t80\t.\tAT\tA\t50\tPASS\t.\tGT:DP:GQ\t0/1:39:99
     assert!(summary_md.contains("| ALL | 3 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 |"));
 
     let (header, rows) = parse_tsv(&dir.path().join("out.variants.tsv"));
+    assert!(header.contains(&"a_vaf".to_string()));
+    assert!(header.contains(&"b_vaf".to_string()));
+    assert!(header.contains(&"hap_group".to_string()));
     assert!(header.contains(&"dist_to_homopolymer".to_string()));
     assert!(!header.contains(&"dist_to_region_bound".to_string()));
     assert!(!header.contains(&"vep_impact".to_string()));
-    // 5 discordant rows: pos 20 (gt_mismatch), 30 (a_pass_b_filt), 40 (a_filt_b_pass), 60 (a_only_pass), 61 (b_only_pass)
-    assert_eq!(rows.len(), 5);
+    // 3 shared_pass (pos 10, 80 ATG>A, 80 AT>A) + 5 discordant rows (pos 20, 30, 40, 60, 61)
+    assert_eq!(rows.len(), 8);
+    assert_eq!(
+        rows.iter().filter(|r| r["category"] == "shared_pass").count(),
+        3
+    );
 
     let by_pos = |p: &str| rows.iter().find(|r| r["pos"] == p).expect("row by pos");
 
@@ -287,7 +294,8 @@ chr1\t19\t.\tAA\tA\t50\tPASS\t.\tGT\t0/1
         .stdout(predicate::str::contains("| INDEL | 1 | 0 | 0 | 0 |"));
 
     let (_, rows) = parse_tsv(&dir.path().join("norm.variants.tsv"));
-    assert_eq!(rows.len(), 0);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["category"], "shared_pass");
 }
 
 #[test]
@@ -555,9 +563,11 @@ chr1\t20\t.\tC\tT\t50\tPASS\t.\tGT\t0/1\t0/1
 
     assert!(dir.path().join("nested/run1/cmp.summary.md").is_file());
     let (_, rows) = parse_tsv(&dir.path().join("nested/run1/cmp.variants.tsv"));
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["pos"], "20");
-    assert_eq!(rows[0]["category"], "gt_mismatch");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["pos"], "10");
+    assert_eq!(rows[0]["category"], "shared_pass");
+    assert_eq!(rows[1]["pos"], "20");
+    assert_eq!(rows[1]["category"], "gt_mismatch");
 }
 
 #[test]
@@ -633,15 +643,24 @@ fn test_real_vep_rs_embedded_end_to_end() {
         .stdout(predicate::str::contains("| ALL | 1 | 1 | 1 | 0 |"));
 
     let (_, rows) = parse_tsv(&dir.path().join("real_vep/out.variants.tsv"));
-    assert_eq!(rows.len(), 2);
+    // 1 shared_pass (not VEP-annotated) + 2 discordant rows (annotated with real VEP)
+    assert_eq!(rows.len(), 3);
     for r in &rows {
-        assert_ne!(r["vep_impact"], ".", "expected real VEP impact for {r:?}");
-        assert_ne!(r["vep_consequence"], ".", "expected real VEP consequence for {r:?}");
-        assert_ne!(r["vep_symbol"], ".", "expected real VEP gene symbol for {r:?}");
-        assert!(
-            r["dist_to_homopolymer"].parse::<u64>().is_ok(),
-            "expected numeric dist_to_homopolymer on real GRCh37 chr21 for {r:?}"
-        );
+        if r["category"] == "shared_pass" {
+            assert_eq!(r["vep_impact"], ".", "shared_pass should skip VEP annotation");
+            assert_eq!(
+                r["dist_to_homopolymer"], ".",
+                "shared_pass should skip homopolymer scan"
+            );
+        } else {
+            assert_ne!(r["vep_impact"], ".", "expected real VEP impact for {r:?}");
+            assert_ne!(r["vep_consequence"], ".", "expected real VEP consequence for {r:?}");
+            assert_ne!(r["vep_symbol"], ".", "expected real VEP gene symbol for {r:?}");
+            assert!(
+                r["dist_to_homopolymer"].parse::<u64>().is_ok(),
+                "expected numeric dist_to_homopolymer on real GRCh37 chr21 for {r:?}"
+            );
+        }
     }
 
     // Verify embedded `vcfcmp vep --version` and `vcfcmp vep --help` with zero external binary
@@ -1349,13 +1368,18 @@ chr1\t902\t.\tCG\tTA\t50\tPASS\t.\tGT:GQ\t0/1:99
             "| ALL | 8 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0.7273 |",
         ));
 
-    // TSV: the genotype mismatches (cases 1, 2, 8) and the hap_match clusters 510/519 and
-    // 610/619; zero a_only_pass, b_only_pass or b_only_filt rows.
+    // TSV: all PASS variants including shared_pass, genotype mismatches (cases 1, 2, 8), and
+    // the hap_match clusters 510/519 and 610/619; zero a_only_pass, b_only_pass or b_only_filt rows.
     let (_, rows) = parse_tsv(&dir.path().join("dup_reps.variants.tsv"));
     let got: Vec<(&str, &str)> = rows
         .iter()
+        .filter(|r| r["category"] != "shared_pass")
         .map(|r| (r["pos"].as_str(), r["category"].as_str()))
         .collect();
+    assert_eq!(
+        rows.iter().filter(|r| r["category"] == "shared_pass").count(),
+        6
+    );
     assert_eq!(
         got,
         vec![
@@ -1646,7 +1670,7 @@ fn test_equivalent_indel_merge_is_symmetric_and_ignores_dropped_filtered_copies(
             "filtered",
             rec(10, "CA", "C", "PASS", "0/1", 50) + &rec(19, "AA", "A", "PASS", "1/1", 90),
             rec(10, "CA", "C", "PASS", "0/1", 99) + &rec(19, "AA", "A", "LowQual", "1/1", 99),
-            vec![],
+            vec!["shared_pass"],
         ),
     ];
     for (name, x, y, want_categories) in cases {
@@ -1711,6 +1735,7 @@ fn run_snpindel(dir: &Path, prefix: &str, extra: &[&str]) -> assert_cmd::assert:
 fn categories(path: &Path) -> Vec<(String, String, String, String)> {
     let (_, rows) = parse_tsv(path);
     rows.iter()
+        .filter(|r| r["category"] != "shared_pass")
         .map(|r| {
             (
                 r["pos"].clone(),
@@ -2161,4 +2186,555 @@ chr1\t3\t.\tG\tA\t50\tLowQual\t.\tGT\t0/1\n"
         .stdout(predicate::str::contains("REF/FASTA mismatches:** A=1, B=2 record(s)"))
         .stdout(predicate::str::contains("filter-aware (PASS vs filtered, allele-level)"))
         .stdout(predicate::str::contains("(1 cluster(s) with REF/FASTA mismatch)"));
+}
+
+#[test]
+fn test_vaf_discovery_auto_and_explicit_overrides() {
+    let dir = tempdir().unwrap();
+    let fa = dir.path().join("ref.fa");
+    write_fasta_with_patches(
+        &fa,
+        &[(
+            "chr1",
+            200,
+            &[
+                (10, "A"),
+                (20, "C"),
+                (30, "G"),
+                (40, "T"),
+                (50, "A"),
+                (60, "C"),
+            ],
+        )],
+    );
+
+    // VCF A exercises auto-detection precedence:
+    //  pos 10: FORMAT/VAF (0.04) preferred over FORMAT/AF (0.50) and FORMAT/AD (50,50)
+    //  pos 20: FORMAT/AF (0.08) preferred over FORMAT/AD (80,20)
+    //  pos 30: FORMAT/AD (70,10,20) with GT 0/2 -> 20 / 100 = 0.2
+    //  pos 40: FORMAT/AO (15) + FORMAT/RO (85) -> 15 / 100 = 0.15
+    //  pos 50: FORMAT/AO (6) + FORMAT/DP (100) (no RO) -> 6 / 100 = 0.06
+    //  pos 60: INFO/AF (0.35) only in sample mode -> NOT used by auto (avoids population AF like gnomAD),
+    //          requires explicit --vaf-a INFO:AF; INFO/VAF is still accepted in sample auto mode.
+    let a_vcf = dir.path().join("a.vcf");
+    write_file(
+        &a_vcf,
+        "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=200>
+##INFO=<ID=VAF,Number=A,Type=Float,Description=\"Sample VAF\">
+##INFO=<ID=AF,Number=A,Type=Float,Description=\"Population Allele Frequency\">
+##INFO=<ID=CUSTOM_AF,Number=1,Type=Float,Description=\"Custom AF\">
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">
+##FORMAT=<ID=VAF,Number=A,Type=Float,Description=\"VAF\">
+##FORMAT=<ID=AF,Number=A,Type=Float,Description=\"AF\">
+##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"AD\">
+##FORMAT=<ID=AO,Number=A,Type=Integer,Description=\"AO\">
+##FORMAT=<ID=RO,Number=1,Type=Integer,Description=\"RO\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+chr1\t10\t.\tA\tG\t50\tPASS\tCUSTOM_AF=0.9\tGT:VAF:AF:AD\t0/1:0.04:0.50:50,50
+chr1\t20\t.\tC\tT\t50\tPASS\t.\tGT:AF:AD\t0/1:0.08:80,20
+chr1\t30\t.\tG\tA,T\t50\tPASS\t.\tGT:AD\t0/2:70,10,20
+chr1\t40\t.\tT\tC\t50\tPASS\t.\tGT:AO:RO\t0/1:15:85
+chr1\t50\t.\tA\tT\t50\tPASS\t.\tGT:AO:DP\t0/1:6:100
+chr1\t60\t.\tC\tG\t50\tPASS\tAF=0.35\tGT:DP\t0/1:100
+",
+    );
+
+    // VCF B uses VarScan-style percentage FORMAT/FREQ alongside FORMAT/AD.
+    let b_vcf = dir.path().join("b.vcf");
+    write_file(
+        &b_vcf,
+        "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=200>
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
+##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"AD\">
+##FORMAT=<ID=FREQ,Number=1,Type=String,Description=\"VarScan Freq\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+chr1\t10\t.\tA\tG\t50\tPASS\t.\tGT:AD:FREQ\t0/1:95,5:12.5%
+chr1\t20\t.\tC\tT\t50\tPASS\t.\tGT:AD:FREQ\t0/1:90,10:7.5%
+chr1\t30\t.\tG\tT\t50\tPASS\t.\tGT:AD:FREQ\t0/1:80,20:20%
+chr1\t40\t.\tT\tC\t50\tPASS\t.\tGT:AD:FREQ\t0/1:85,15:15%
+chr1\t50\t.\tA\tT\t50\tPASS\t.\tGT:AD:FREQ\t0/1:94,6:6%
+chr1\t60\t.\tC\tG\t50\tPASS\t.\tGT:AD:FREQ\t0/1:65,35:35%
+",
+    );
+
+    // 1) Auto mode
+    run_snpindel(dir.path(), "vaf_auto", &[]).success();
+    let (_, rows) = parse_tsv(&dir.path().join("vaf_auto.variants.tsv"));
+    assert_eq!(rows.len(), 6);
+    let by_pos = |p: &str| rows.iter().find(|r| r["pos"] == p).unwrap();
+    assert_eq!(by_pos("10")["a_vaf"], "0.04");
+    assert_eq!(by_pos("10")["b_vaf"], "0.05"); // auto picked AD 5/(95+5)
+    assert_eq!(by_pos("20")["a_vaf"], "0.08");
+    assert_eq!(by_pos("30")["a_vaf"], "0.2");
+    assert_eq!(by_pos("40")["a_vaf"], "0.15");
+    assert_eq!(by_pos("50")["a_vaf"], "0.06");
+    // Sample mode auto-detect does NOT mistake population INFO/AF for sample VAF
+    assert_eq!(by_pos("60")["a_vaf"], ".");
+
+    // 2) Explicit --vaf-a INFO:CUSTOM_AF,INFO:AF,FORMAT:AD and --vaf-b FORMAT:FREQ (percentage string)
+    run_snpindel(
+        dir.path(),
+        "vaf_override",
+        &["--vaf-a", "INFO:CUSTOM_AF,INFO:AF,FORMAT:AD", "--vaf-b", "FORMAT:FREQ"],
+    )
+    .success()
+    .stdout(predicate::str::contains(
+        "VAF discovery:** A=INFO/CUSTOM_AF → INFO/AF → FORMAT/AD, B=FORMAT/FREQ",
+    ));
+
+    let (_, ov_rows) = parse_tsv(&dir.path().join("vaf_override.variants.tsv"));
+    let ov_pos = |p: &str| ov_rows.iter().find(|r| r["pos"] == p).unwrap();
+    assert_eq!(ov_pos("10")["a_vaf"], "0.9"); // INFO:CUSTOM_AF
+    assert_eq!(ov_pos("10")["b_vaf"], "0.125"); // 12.5%
+    assert_eq!(ov_pos("20")["a_vaf"], "0.2"); // fallback to FORMAT:AD 20/(80+20)
+    assert_eq!(ov_pos("20")["b_vaf"], "0.075"); // 7.5%
+    assert_eq!(ov_pos("60")["a_vaf"], "0.35"); // explicit INFO:AF works when requested
+
+    // 3) Invalid --vaf fails fast
+    run_snpindel(dir.path(), "vaf_bad", &["--vaf", "BOGUS:AF"])
+        .failure()
+        .stderr(predicate::str::contains("Unknown VAF field scope"));
+}
+
+#[test]
+fn test_report_vaf_wiggle_separate_vaf_mm_and_allele_vs_genotype() {
+    let dir = tempdir().unwrap();
+    let fa = dir.path().join("ref.fa");
+    // 1-based: 1..10 C's, 11..20 A's (homopolymer for shifted hap_match indel), then ACGT...
+    let mut seq = String::from("CCCCCCCCCCAAAAAAAAAA");
+    seq.push_str(&"ACGT".repeat(80));
+    write_file(&fa, &format!(">chr1\n{seq}\n"));
+    // Verify bases at 101..: 101=A, 102=C, 103=G, 104=T, 105=A, 106=C, 107=G, 108=T, 109=A, 110=C
+    let header = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=340>
+##FILTER=<ID=LowQual,Description=\"Low quality\">
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">
+##FORMAT=<ID=VAF,Number=A,Type=Float,Description=\"VAF\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+";
+    // Variants:
+    // - 10:CA>C (A, 0.06) <-> 19:AA>A (B, 0.04): shifted INDEL hap_match, wiggle-matched across 0.05!
+    // - 101:A>G: shared_pass SNP, exact same bin (<0.05): a=0.03, b=0.03
+    // - 105:A>G: shared_pass SNP, cross-bin WIGGLE matched across 0.05: a=0.06 (0.05-0.1), b=0.04 (<0.05)
+    // - 109:A>G: shared_pass SNP, OUTSIDE wiggle -> VAF MISMATCH: a=0.30 (>=0.2), b=0.03 (<0.05)
+    // - 113:A>G: gt_mismatch SNP (0/1 vs 1/1), exact same bin (0.1-0.2): a=0.15, b=0.14
+    // - 117:A>G: a_only_pass SNP (FN in 0.05-0.1): a=0.08
+    // - 121:A>G: b_only_pass SNP (FP in <0.05): b=0.02
+    // - 125:A>G: a_pass_b_filt SNP (FN in >=0.2): a=0.40, b=0.40 LowQual
+    // - 129:A>G: a_filt_b_pass SNP (FP in 0.1-0.2): a=0.12 LowQual, b=0.12 PASS
+    write_file(
+        &dir.path().join("a.vcf"),
+        &format!(
+            "{header}\
+chr1\t10\t.\tCA\tC\t50\tPASS\t.\tGT:DP:VAF\t0/1:100:0.06
+chr1\t101\t.\tA\tG\t50\tPASS\t.\tGT:DP:VAF\t0/1:100:0.03
+chr1\t105\t.\tA\tG\t50\tPASS\t.\tGT:DP:VAF\t0/1:100:0.06
+chr1\t109\t.\tA\tG\t50\tPASS\t.\tGT:DP:VAF\t0/1:100:0.30
+chr1\t113\t.\tA\tG\t50\tPASS\t.\tGT:DP:VAF\t0/1:100:0.15
+chr1\t117\t.\tA\tG\t50\tPASS\t.\tGT:DP:VAF\t0/1:100:0.08
+chr1\t125\t.\tA\tG\t50\tPASS\t.\tGT:DP:VAF\t0/1:100:0.40
+chr1\t129\t.\tA\tG\t50\tLowQual\t.\tGT:DP:VAF\t0/1:100:0.12
+"
+        ),
+    );
+    write_file(
+        &dir.path().join("b.vcf"),
+        &format!(
+            "{header}\
+chr1\t19\t.\tAA\tA\t50\tPASS\t.\tGT:DP:VAF\t0/1:100:0.04
+chr1\t101\t.\tA\tG\t50\tPASS\t.\tGT:DP:VAF\t0/1:100:0.03
+chr1\t105\t.\tA\tG\t50\tPASS\t.\tGT:DP:VAF\t0/1:100:0.04
+chr1\t109\t.\tA\tG\t50\tPASS\t.\tGT:DP:VAF\t0/1:100:0.03
+chr1\t113\t.\tA\tG\t50\tPASS\t.\tGT:DP:VAF\t1/1:100:0.14
+chr1\t121\t.\tA\tG\t50\tPASS\t.\tGT:DP:VAF\t0/1:100:0.02
+chr1\t125\t.\tA\tG\t50\tLowQual\t.\tGT:DP:VAF\t0/1:100:0.40
+chr1\t129\t.\tA\tG\t50\tPASS\t.\tGT:DP:VAF\t0/1:100:0.12
+"
+        ),
+    );
+
+    run_snpindel(dir.path(), "run1", &[]).success();
+    let tsv_in = dir.path().join("run1.variants.tsv");
+
+    // Verify hap_group links the shifted indel pair
+    let (_, var_rows) = parse_tsv(&tsv_in);
+    let hap_groups: Vec<&str> = var_rows
+        .iter()
+        .filter(|r| r["category"] == "hap_match")
+        .map(|r| r["hap_group"].as_str())
+        .collect();
+    assert_eq!(hap_groups.len(), 2);
+    assert_ne!(hap_groups[0], ".");
+    assert_eq!(hap_groups[0], hap_groups[1]);
+
+    // Run `vcfcmp report`
+    let rep_prefix = dir.path().join("bench");
+    Command::cargo_bin("vcfcmp")
+        .unwrap()
+        .args([
+            "report",
+            "--prefix",
+            rep_prefix.to_str().unwrap(),
+            "--title",
+            "Somatic Wiggle Test",
+            tsv_in.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Somatic Wiggle Test"));
+
+    let (_, rows) = parse_tsv(&dir.path().join("bench.report.tsv"));
+    let find_row = |mode: &str, vt: &str, bin: &str| {
+        rows.iter()
+            .find(|r| {
+                r["sample"] == "ALL"
+                    && r["mode"] == mode
+                    && r["region"] == "ALL"
+                    && r["var_type"] == vt
+                    && r["vaf_bin"] == bin
+            })
+            .unwrap_or_else(|| panic!("missing row ({mode}, {vt}, {bin})"))
+    };
+
+    // Allele-level SNP GLOBAL:
+    // TPs = pos 101, 105, 109 (VAF MM still counted in global TP!), 113 (gt_mismatch is allele TP) -> tp_a=4, tp_b=4
+    // FN = pos 117 (a_only_pass), 125 (a_pass_b_filt) -> fn=2
+    // FP = pos 121 (b_only_pass), 129 (a_filt_b_pass) -> fp=2
+    // VAF MM tracked separately = 1 (pos 109)
+    let snp_all = find_row("allele", "SNP", "ALL");
+    assert_eq!(snp_all["tp_a"], "4");
+    assert_eq!(snp_all["tp_b"], "4");
+    assert_eq!(snp_all["fn"], "2");
+    assert_eq!(snp_all["fp"], "2");
+    assert_eq!(snp_all["vaf_mm_a"], "1");
+    assert_eq!(snp_all["vaf_mm_b"], "1");
+    assert_eq!(snp_all["a_pass_b_filt"], "1");
+    assert_eq!(snp_all["a_filt_b_pass"], "1");
+    assert_eq!(snp_all["recall"], "0.666667");
+    assert_eq!(snp_all["precision"], "0.666667");
+
+    // Allele-level SNP `<0.05`:
+    // A: pos 101 -> tp_a=1, fn=0, vaf_mm_a=0 -> recall=1.0
+    // B: pos 101 (exact) + pos 105 (wiggle!) -> tp_b=2; pos 109 -> vaf_mm_b=1; pos 121 -> fp=1 -> prec=2/4=0.5
+    let snp_low = find_row("allele", "SNP", "<0.05");
+    assert_eq!(snp_low["tp_a"], "1");
+    assert_eq!(snp_low["tp_b"], "2");
+    assert_eq!(snp_low["fn"], "0");
+    assert_eq!(snp_low["fp"], "1");
+    assert_eq!(snp_low["vaf_mm_a"], "0");
+    assert_eq!(snp_low["vaf_mm_b"], "1");
+    assert_eq!(snp_low["recall"], "1.000000");
+    assert_eq!(snp_low["precision"], "0.500000");
+
+    // Allele-level SNP `0.05-0.1`:
+    // A: pos 105 (wiggle!) -> tp_a=1; pos 117 -> fn=1; vaf_mm_a=0 -> recall=0.5
+    let snp_mid1 = find_row("allele", "SNP", "0.05-0.1");
+    assert_eq!(snp_mid1["tp_a"], "1");
+    assert_eq!(snp_mid1["fn"], "1");
+    assert_eq!(snp_mid1["vaf_mm_a"], "0");
+    assert_eq!(snp_mid1["recall"], "0.500000");
+
+    // Allele-level SNP `>=0.2`:
+    // A: pos 109 -> vaf_mm_a=1 (outside wiggle); pos 125 -> fn=1; tp_a=0 -> recall=0.0
+    let snp_hi = find_row("allele", "SNP", ">=0.2");
+    assert_eq!(snp_hi["tp_a"], "0");
+    assert_eq!(snp_hi["vaf_mm_a"], "1");
+    assert_eq!(snp_hi["fn"], "1");
+    assert_eq!(snp_hi["recall"], "0.000000");
+
+    // Genotype-level SNP `0.1-0.2`: pos 113 gt_mismatch becomes FN & FP (instead of TP)!
+    let snp_gt_mid2 = find_row("genotype", "SNP", "0.1-0.2");
+    assert_eq!(snp_gt_mid2["tp_a"], "0");
+    assert_eq!(snp_gt_mid2["tp_b"], "0");
+    assert_eq!(snp_gt_mid2["fn"], "1");
+    assert_eq!(snp_gt_mid2["fp"], "2"); // pos 113 gt_mismatch + pos 129 a_filt_b_pass
+
+    // Allele-level INDEL: shifted hap_match (0.06 vs 0.04) resolved via hap_group and wiggle-matched!
+    let ind_all = find_row("allele", "INDEL", "ALL");
+    assert_eq!(ind_all["tp_a"], "1");
+    assert_eq!(ind_all["tp_b"], "1");
+    assert_eq!(ind_all["vaf_mm_a"], "0");
+    assert_eq!(ind_all["vaf_mm_b"], "0");
+    assert_eq!(ind_all["recall"], "1.000000");
+    assert_eq!(ind_all["precision"], "1.000000");
+    assert_eq!(find_row("allele", "INDEL", "0.05-0.1")["tp_a"], "1");
+    assert_eq!(find_row("allele", "INDEL", "<0.05")["tp_b"], "1");
+
+    // Check HTML report exists, is self-contained, and embeds valid JSON data including FN/FP histograms
+    let html = fs::read_to_string(dir.path().join("bench.report.html")).unwrap();
+    assert!(html.contains("<!DOCTYPE html>"));
+    assert!(html.contains("Somatic Wiggle Test"));
+    assert!(html.contains("vcfcmp-data"));
+    assert!(html.contains("\"n_wiggle_bin\":2")); // pos 105 SNP + pos 10 INDEL
+    assert!(html.contains("\"n_mismatch\":1")); // pos 109 SNP
+    assert!(html.contains("\"vaf_hist\""));
+    assert!(html.contains("\"fn_snp\""));
+    assert!(html.contains("\"fp_snp\""));
+}
+
+#[test]
+fn test_report_multi_sample_and_named_regions_in_out() {
+    let dir = tempdir().unwrap();
+    let fa = dir.path().join("ref.fa");
+    write_fasta_with_patches(
+        &fa,
+        &[(
+            "chr1",
+            400,
+            &[(50, "A"), (60, "AT"), (200, "C"), (250, "CG"), (300, "G")],
+        )],
+    );
+
+    let header = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=400>
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
+##FORMAT=<ID=VAF,Number=A,Type=Float,Description=\"VAF\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+";
+    // Sample 1:
+    //  pos 50 (in hc, in panel): SNP TP (0.04 / 0.04)
+    //  pos 60 (in hc, in panel): INDEL FN (0.12)
+    //  pos 200 (in hc, out panel): SNP FP (0.08)
+    //  pos 300 (out hc, out panel): SNP TP (0.30 / 0.30)
+    write_file(
+        &dir.path().join("a.vcf"),
+        &format!(
+            "{header}\
+chr1\t50\t.\tA\tG\t50\tPASS\t.\tGT:VAF\t0/1:0.04
+chr1\t60\t.\tAT\tA\t50\tPASS\t.\tGT:VAF\t0/1:0.12
+chr1\t300\t.\tG\tA\t50\tPASS\t.\tGT:VAF\t0/1:0.30
+"
+        ),
+    );
+    write_file(
+        &dir.path().join("b.vcf"),
+        &format!(
+            "{header}\
+chr1\t50\t.\tA\tG\t50\tPASS\t.\tGT:VAF\t0/1:0.04
+chr1\t200\t.\tC\tT\t50\tPASS\t.\tGT:VAF\t0/1:0.08
+chr1\t300\t.\tG\tA\t50\tPASS\t.\tGT:VAF\t0/1:0.30
+"
+        ),
+    );
+    run_snpindel(dir.path(), "sample1", &[]).success();
+
+    // Sample 2:
+    //  pos 50 (in hc, in panel): SNP TP (0.03 / 0.03)
+    //  pos 250 (out hc, out panel): INDEL TP (0.25 / 0.25)
+    write_file(
+        &dir.path().join("a.vcf"),
+        &format!(
+            "{header}\
+chr1\t50\t.\tA\tG\t50\tPASS\t.\tGT:VAF\t0/1:0.03
+chr1\t250\t.\tCG\tC\t50\tPASS\t.\tGT:VAF\t0/1:0.25
+"
+        ),
+    );
+    write_file(
+        &dir.path().join("b.vcf"),
+        &format!(
+            "{header}\
+chr1\t50\t.\tA\tG\t50\tPASS\t.\tGT:VAF\t0/1:0.03
+chr1\t250\t.\tCG\tC\t50\tPASS\t.\tGT:VAF\t0/1:0.25
+"
+        ),
+    );
+    run_snpindel(dir.path(), "sample2", &[]).success();
+
+    // Gzip sample2.variants.tsv to verify gzipped TSV support too.
+    let s2_tsv = dir.path().join("sample2.variants.tsv");
+    let s2_gz = dir.path().join("sample2.variants.tsv.gz");
+    {
+        let raw = fs::read(&s2_tsv).unwrap();
+        let f = File::create(&s2_gz).unwrap();
+        let mut enc = GzEncoder::new(f, Compression::default());
+        enc.write_all(&raw).unwrap();
+        enc.finish().unwrap();
+    }
+
+    // Named gzipped BED region `high_conf`: 0-based [0, 220) -> covers pos 50, 60, 200; excludes 250, 300.
+    let hc_bed = dir.path().join("high_conf.bed.gz");
+    {
+        let f = File::create(&hc_bed).unwrap();
+        let mut enc = GzEncoder::new(f, Compression::default());
+        writeln!(enc, "chr1\t0\t220").unwrap();
+        enc.finish().unwrap();
+    }
+
+    let rep_prefix = dir.path().join("multi");
+    Command::cargo_bin("vcfcmp")
+        .unwrap()
+        .args([
+            "report",
+            "--prefix",
+            rep_prefix.to_str().unwrap(),
+            "--vaf-bins",
+            "0.05,0.2",
+            "--regions",
+            &format!("hc={}", hc_bed.to_str().unwrap()),
+            "--regions",
+            "panel=chr1:1-100",
+            dir.path().join("sample1.variants.tsv").to_str().unwrap(),
+            s2_gz.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("hc [in ]"))
+        .stdout(predicate::str::contains("hc [out]"))
+        .stdout(predicate::str::contains("panel [in ]"))
+        .stdout(predicate::str::contains("panel [out]"));
+
+    let (_, rows) = parse_tsv(&dir.path().join("multi.report.tsv"));
+    let get = |sample: &str, reg: &str, status: &str, vt: &str, bin: &str| {
+        rows.iter()
+            .find(|r| {
+                r["sample"] == sample
+                    && r["mode"] == "allele"
+                    && r["region"] == reg
+                    && r["region_status"] == status
+                    && r["var_type"] == vt
+                    && r["vaf_bin"] == bin
+            })
+            .unwrap_or_else(|| panic!("missing ({sample}, {reg}, {status}, {vt}, {bin})"))
+    };
+
+    // Pooled `hc` IN:
+    //  SNP: pos 50 (s1 TP) + pos 50 (s2 TP) + pos 200 (s1 FP) -> tp=2, fn=0, fp=1 (R=1.0, P=2/3)
+    //  INDEL: pos 60 (s1 FN) -> tp=0, fn=1, fp=0 (R=0.0)
+    let hc_in_snp = get("ALL", "hc", "in", "SNP", "ALL");
+    assert_eq!(hc_in_snp["tp_a"], "2");
+    assert_eq!(hc_in_snp["fn"], "0");
+    assert_eq!(hc_in_snp["fp"], "1");
+    assert_eq!(hc_in_snp["recall"], "1.000000");
+    assert_eq!(hc_in_snp["precision"], "0.666667");
+
+    let hc_out_snp = get("ALL", "hc", "out", "SNP", "ALL");
+    assert_eq!(hc_out_snp["tp_a"], "1"); // pos 300 in s1
+    assert_eq!(hc_out_snp["fn"], "0");
+    assert_eq!(hc_out_snp["fp"], "0");
+
+    let hc_in_ind = get("ALL", "hc", "in", "INDEL", "ALL");
+    assert_eq!(hc_in_ind["tp_a"], "0");
+    assert_eq!(hc_in_ind["fn"], "1");
+    let hc_out_ind = get("ALL", "hc", "out", "INDEL", "ALL");
+    assert_eq!(hc_out_ind["tp_a"], "1"); // pos 250 in s2
+    assert_eq!(hc_out_ind["fn"], "0");
+
+    // In + Out == Overall invariant check for `panel` as well
+    let pan_in = get("ALL", "panel", "in", "ALL", "ALL");
+    let pan_out = get("ALL", "panel", "out", "ALL", "ALL");
+    let overall = get("ALL", "ALL", "all", "ALL", "ALL");
+    assert_eq!(
+        pan_in["tp_a"].parse::<u64>().unwrap() + pan_out["tp_a"].parse::<u64>().unwrap(),
+        overall["tp_a"].parse::<u64>().unwrap()
+    );
+    assert_eq!(
+        pan_in["fn"].parse::<u64>().unwrap() + pan_out["fn"].parse::<u64>().unwrap(),
+        overall["fn"].parse::<u64>().unwrap()
+    );
+    assert_eq!(
+        pan_in["fp"].parse::<u64>().unwrap() + pan_out["fp"].parse::<u64>().unwrap(),
+        overall["fp"].parse::<u64>().unwrap()
+    );
+
+    // Per-sample rows exist for both sample1 and sample2
+    assert_eq!(get("sample1", "ALL", "all", "SNP", "ALL")["tp_a"], "2");
+    assert_eq!(get("sample2", "ALL", "all", "INDEL", "ALL")["tp_a"], "1");
+
+    // Duplicate region names error cleanly
+    Command::cargo_bin("vcfcmp")
+        .unwrap()
+        .args([
+            "report",
+            "--regions",
+            "dup=chr1:1-100",
+            "--regions",
+            "dup=chr1:101-200",
+            dir.path().join("sample1.variants.tsv").to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Duplicate region name"));
+
+    // Verify `--regions col4:<bed.gz>` produces identical results to passing separate BEDs!
+    let col4_bed = dir.path().join("combined.bed.gz");
+    {
+        let f = File::create(&col4_bed).unwrap();
+        let mut enc = GzEncoder::new(f, Compression::default());
+        writeln!(enc, "chr1\t0\t220\thc").unwrap();
+        writeln!(enc, "chr1\t0\t100\tpanel").unwrap();
+        enc.finish().unwrap();
+    }
+    let col4_prefix = dir.path().join("multi_col4");
+    Command::cargo_bin("vcfcmp")
+        .unwrap()
+        .args([
+            "report",
+            "--prefix",
+            col4_prefix.to_str().unwrap(),
+            "--vaf-bins",
+            "0.05,0.2",
+            "--regions",
+            &format!("col4:{}", col4_bed.to_str().unwrap()),
+            dir.path().join("sample1.variants.tsv").to_str().unwrap(),
+            s2_gz.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let tsv_sep = fs::read_to_string(dir.path().join("multi.report.tsv")).unwrap();
+    let tsv_col4 = fs::read_to_string(dir.path().join("multi_col4.report.tsv")).unwrap();
+    assert_eq!(
+        tsv_sep, tsv_col4,
+        "col4 BED4 report TSV must be byte-for-byte identical to passing separate BEDs"
+    );
+
+    // >50 distinct labels in col4 fails fast, and --max-region-labels overrides it
+    let many_bed = dir.path().join("many.bed");
+    let mut many_str = String::new();
+    for i in 0..52 {
+        many_str.push_str(&format!("chr1\t{}\t{}\treg_{i}\n", i * 5, i * 5 + 4));
+    }
+    write_file(&many_bed, &many_str);
+    Command::cargo_bin("vcfcmp")
+        .unwrap()
+        .args([
+            "report",
+            "--regions",
+            &format!("col4:{}", many_bed.to_str().unwrap()),
+            dir.path().join("sample1.variants.tsv").to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("more than 50 distinct labels"));
+
+    // Reserved name `ALL` is rejected for both sample labels and region names
+    Command::cargo_bin("vcfcmp")
+        .unwrap()
+        .args([
+            "report",
+            &format!("ALL={}", dir.path().join("sample1.variants.tsv").to_str().unwrap()),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("reserved"));
+    Command::cargo_bin("vcfcmp")
+        .unwrap()
+        .args([
+            "report",
+            "--regions",
+            "ALL=chr1:1-100",
+            dir.path().join("sample1.variants.tsv").to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("reserved"));
 }

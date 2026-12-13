@@ -243,7 +243,7 @@ pub fn annotate_discordant(
     cfg: &VepConfig,
     include_filtered: bool,
 ) -> Result<()> {
-    let emit = |v: &DiscordantVariant| v.category.should_emit(include_filtered);
+    let emit = |v: &DiscordantVariant| v.category.should_annotate_discordant(include_filtered);
     if !variants.iter().any(emit) {
         return Ok(());
     }
@@ -285,7 +285,7 @@ pub fn annotate_discordant(
 
     let annotations = parse_vep_vcf(&out_vcf)?;
     for v in variants.iter_mut().filter(|v| emit(v)) {
-        let lookup = (v.chrom.clone(), v.key.clone());
+        let lookup = (v.chrom.to_string(), v.key.clone());
         if let Some(ann) = annotations.get(&lookup) {
             v.vep = Some(ann.clone());
         }
@@ -306,7 +306,7 @@ fn write_minimal_vcf(
     writeln!(w, "##fileformat=VCFv4.2")?;
     let mut seen_contigs = HashSet::new();
     for v in variants.iter().filter(|v| emit(v)) {
-        if seen_contigs.insert(&v.chrom) {
+        if seen_contigs.insert(v.chrom.as_ref()) {
             writeln!(w, "##contig=<ID={}>", v.chrom)?;
         }
     }
@@ -314,7 +314,7 @@ fn write_minimal_vcf(
 
     let mut emitted: HashSet<(&str, &VariantKey)> = HashSet::new();
     for v in variants.iter().filter(|v| emit(v)) {
-        if emitted.insert((v.chrom.as_str(), &v.key)) {
+        if emitted.insert((v.chrom.as_ref(), &v.key)) {
             writeln!(
                 w,
                 "{}\t{}\t.\t{}\t{}\t.\tPASS\t.",

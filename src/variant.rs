@@ -141,6 +141,7 @@ pub struct VariantRecord {
     pub gt: GenotypeClass,
     pub dp: Option<i32>,
     pub gq: Option<i32>,
+    pub vaf: Option<f64>,
 }
 
 impl VariantRecord {

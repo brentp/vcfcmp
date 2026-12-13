@@ -29,7 +29,7 @@ pub fn annotate_homopolymer_distance(
 ) {
     for v in variants
         .iter_mut()
-        .filter(|v| v.category.should_emit(include_filtered))
+        .filter(|v| v.category.should_annotate_discordant(include_filtered))
     {
         v.dist_to_homopolymer = distance_to_homopolymer(seq, &v.key, min_len);
     }

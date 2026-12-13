@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use rust_htslib::bcf::record::{GenotypeAllele, Numeric};
 use rust_htslib::bcf::{self, Read as BcfRead};
 
+use crate::vaf::VafSpec;
 use crate::variant::{GenotypeClass, VariantKey, VariantRecord, trim_variant};
 
 /// Metadata extracted from a VCF/BCF header.
@@ -53,6 +54,7 @@ pub struct VcfSource {
     finished_contigs: HashSet<String>,
     pub stats: ReadStats,
     eof: bool,
+    vaf_spec: VafSpec,
     /// Input path, for error messages.
     label: String,
 }
@@ -64,7 +66,7 @@ struct NormChild {
 }
 
 impl VcfSource {
-    pub fn open(path: &Path, normalize: bool, fasta: &Path) -> Result<Self> {
+    pub fn open(path: &Path, normalize: bool, fasta: &Path, vaf_spec: VafSpec) -> Result<Self> {
         if !path.exists() {
             bail!("Input VCF/BCF file does not exist: {:?}", path);
         }
@@ -97,6 +99,7 @@ impl VcfSource {
             finished_contigs: HashSet::new(),
             stats: ReadStats::default(),
             eof: false,
+            vaf_spec,
             label: path.display().to_string(),
         })
     }
@@ -330,10 +333,14 @@ impl VcfSource {
             return Ok(None);
         }
         let pos = pos as u64;
-        let mut real_alts = alleles[1..].iter().filter(|a| !is_placeholder_alt(a));
-        let Some(&first_alt) = real_alts.next() else {
+        let mut real_alts = alleles[1..]
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| !is_placeholder_alt(a));
+        let Some((first_alt_offset, &first_alt)) = real_alts.next() else {
             return Ok(None);
         };
+        let first_alt_idx = first_alt_offset + 1;
 
         let multiallelic_err = |sample_gt: Option<String>| {
             let alts: Vec<String> = alleles[1..]
@@ -353,10 +360,10 @@ impl VcfSource {
             )
         };
 
-        // Parse sample GT / DP / GQ if in sample mode, selecting the single real ALT carried by
+        // Parse sample GT / DP / GQ / VAF if in sample mode, selecting the single real ALT carried by
         // the sample (non-carrier sites such as `0/0` or `./.` at multiallelic records are skipped).
         // Records lacking FORMAT/GT (common in some SV/CNV callers) are skipped and counted.
-        let (alt_bytes, gt_class, dp, gq) = if let Some(sidx) = sample_idx {
+        let (alt_bytes, alt_idx, gt_class, dp, gq) = if let Some(sidx) = sample_idx {
             let Ok(gts) = record.genotypes() else {
                 self.stats.missing_gt += 1;
                 return Ok(None);
@@ -406,6 +413,7 @@ impl VcfSource {
             };
             (
                 alleles[alt_i],
+                alt_i,
                 gt_class,
                 extract_format_int(record, b"DP", sidx),
                 extract_format_int(record, b"GQ", sidx),
@@ -416,11 +424,13 @@ impl VcfSource {
             }
             (
                 first_alt,
+                first_alt_idx,
                 GenotypeClass::SiteOnly,
                 extract_info_int(record, b"DP"),
                 None,
             )
         };
+        let vaf = self.vaf_spec.extract(record, sample_idx, alt_idx);
 
         // FILTER: empty (.) or PASS-only is treated as PASS.
         let mut filter_names: Vec<String> = Vec::new();
@@ -442,6 +452,7 @@ impl VcfSource {
             gt: gt_class,
             dp,
             gq,
+            vaf,
         }))
     }
 }

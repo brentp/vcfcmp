@@ -18,6 +18,9 @@ pub enum Commands {
     /// Compare SNPs and Indels between two VCF/VCF.GZ/BCF files
     Snpindel(Box<SnpIndelArgs>),
 
+    /// Aggregate one or more snpindel variants.tsv outputs into a VAF- and region-stratified HTML + TSV report
+    Report(Box<ReportArgs>),
+
     /// Run the embedded vep-rs engine directly (supports all vep flags, filter, and recode)
     Vep(VepSubcommandArgs),
 }
@@ -61,6 +64,19 @@ pub struct SnpIndelArgs {
     #[arg(long = "sample-b", conflicts_with = "sample")]
     pub sample_b: Option<String>,
 
+    /// VAF discovery rule for both VCFs (default: auto = FORMAT/VAF, FORMAT/AF, FORMAT/AD,
+    /// FORMAT/AO+RO/DP, INFO/VAF, INFO/AF). Accepts comma-separated specs like FORMAT:AF,FORMAT:AD,INFO:AF.
+    #[arg(long)]
+    pub vaf: Option<String>,
+
+    /// VAF discovery rule for VCF A (truth); overrides auto-detection for A
+    #[arg(long = "vaf-a", conflicts_with = "vaf")]
+    pub vaf_a: Option<String>,
+
+    /// VAF discovery rule for VCF B (query); overrides auto-detection for B
+    #[arg(long = "vaf-b", conflicts_with = "vaf")]
+    pub vaf_b: Option<String>,
+
     /// Also include filtered-only and both-filtered variants in <prefix>.variants.tsv
     /// (they are always counted in the summary contingency table)
     #[arg(long)]
@@ -87,6 +103,44 @@ pub struct SnpIndelArgs {
 
     /// Path to second VCF/VCF.GZ/BCF file (B; treated as query for Recall/Precision)
     pub b_vcf: PathBuf,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ReportArgs {
+    /// Output file prefix (writes <prefix>.report.html and <prefix>.report.tsv)
+    #[arg(long, default_value = "vcfcmp_report")]
+    pub prefix: String,
+
+    /// Title displayed at the top of the HTML report
+    #[arg(long, default_value = "vcfcmp Variant Benchmark Report")]
+    pub title: String,
+
+    /// Comma-separated ascending VAF bin boundaries in (0, 1)
+    #[arg(long = "vaf-bins", default_value = "0.05,0.1,0.2")]
+    pub vaf_bins: String,
+
+    /// Proportional bin-edge wiggle factor (w = min(wiggle_max, wiggle_frac * edge))
+    #[arg(long = "vaf-wiggle-frac", default_value_t = crate::aggregate::DEFAULT_WIGGLE_FRAC)]
+    pub vaf_wiggle_frac: f64,
+
+    /// Maximum bin-edge wiggle cap (w = min(wiggle_max, wiggle_frac * edge))
+    #[arg(long = "vaf-wiggle-max", default_value_t = crate::aggregate::DEFAULT_WIGGLE_MAX)]
+    pub vaf_wiggle_max: f64,
+
+    /// Region set(s) for In vs. Out stratification (repeatable). Accepts:
+    ///   - `[NAME=]PATH.bed[.gz]` or `[NAME=]chrom:start-end[,...]` (single region set)
+    ///   - `col4:PATH.bed[.gz]` (or `col<N>:`, N >= 4) to split a BED file into one region set per label in column N
+    #[arg(short = 'r', long = "regions")]
+    pub regions: Vec<String>,
+
+    /// Maximum distinct region labels allowed from a `col<N>:` BED file (guard against per-feature BED4s)
+    #[arg(long = "max-region-labels", default_value_t = crate::region::DEFAULT_MAX_REGION_LABELS as u64, value_parser = clap::value_parser!(u64).range(1..))]
+    pub max_region_labels: u64,
+
+    /// One or more `<prefix>.variants.tsv` (or `.tsv.gz`) files from `vcfcmp snpindel`,
+    /// optionally labeled via `NAME=PATH`
+    #[arg(required = true)]
+    pub inputs: Vec<String>,
 }
 
 #[derive(Args, Debug, Clone)]

@@ -16,7 +16,7 @@ use crate::variant::{GenotypeClass, VarType, VariantKey, VariantRecord, is_symbo
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Category {
-    /// Same normalized key in A and B, both PASS, same genotype. Counted, never emitted.
+    /// Same normalized key in A and B, both PASS, same genotype. Always emitted in TSV.
     SharedPass,
     /// Different representation, same genotype-aware haplotypes (both PASS).
     HapMatch,
@@ -61,8 +61,8 @@ impl Category {
 
     pub fn should_emit(self, include_filtered: bool) -> bool {
         match self {
-            Category::SharedPass => false,
-            Category::HapMatch
+            Category::SharedPass
+            | Category::HapMatch
             | Category::GtMismatch
             | Category::HapGtMismatch
             | Category::APassBFilt
@@ -76,6 +76,13 @@ impl Category {
             | Category::AOnlyFilt
             | Category::BOnlyFilt => include_filtered,
         }
+    }
+
+    /// Whether this row is a discordant or haplotype-reconciled row that should receive
+    /// expensive per-variant annotations (VEP and homopolymer distance; exact `shared_pass`
+    /// matches are skipped to keep WGS runs fast).
+    pub fn should_annotate_discordant(self, include_filtered: bool) -> bool {
+        self != Category::SharedPass && self.should_emit(include_filtered)
     }
 }
 
@@ -260,13 +267,14 @@ pub struct VepAnnotation {
     pub symbol: String,
 }
 
-/// One VCF's call attributes for a discordant variant row.
+/// One VCF's call attributes for a variant row.
 #[derive(Debug, Clone)]
 pub struct SideCall {
     pub filter: Arc<str>,
     pub gt: GenotypeClass,
     pub dp: Option<i32>,
     pub gq: Option<i32>,
+    pub vaf: Option<f64>,
 }
 
 impl SideCall {
@@ -276,6 +284,7 @@ impl SideCall {
             gt: rec.gt.clone(),
             dp: rec.dp,
             gq: rec.gq,
+            vaf: rec.vaf,
         }
     }
 
@@ -286,7 +295,7 @@ impl SideCall {
 
 #[derive(Debug, Clone)]
 pub struct DiscordantVariant {
-    pub chrom: String,
+    pub chrom: Arc<str>,
     pub key: VariantKey,
     pub category: Category,
     /// `Some` iff the variant is present in A.
@@ -294,6 +303,7 @@ pub struct DiscordantVariant {
     /// `Some` iff the variant is present in B.
     pub b: Option<SideCall>,
     pub overlapping_other: Vec<String>,
+    pub hap_group: Option<u64>,
     pub dist_to_region_bound: Option<u64>,
     pub dist_to_homopolymer: Option<u64>,
     pub vep: Option<VepAnnotation>,
@@ -326,8 +336,8 @@ pub struct ComparisonResult {
     pub mnv: ContingencyCounts,
     pub other: ContingencyCounts,
     pub titv: TiTvSummary,
-    /// Every non-`shared_pass` variant, including rows that are not written to the TSV
-    /// (see [`Category::should_emit`]).
+    /// All evaluated variants (including `shared_pass` and rows not written unless
+    /// `--include-filtered`; see [`Category::should_emit`]).
     pub discordant: Vec<DiscordantVariant>,
     pub haplotype: Option<HaplotypeReport>,
     /// Alternate/duplicate representations of the same variant within A or B deduplicated
@@ -337,9 +347,8 @@ pub struct ComparisonResult {
     pub ref_mismatch: SidePair,
     /// Non-symbolic in-region records extending past the contig end in the FASTA.
     pub out_of_bounds: SidePair,
-    /// Exact `shared_pass` counts by [`VarType`] index (never stored as rows).
-    exact_shared: [u64; 4],
-    exact_shared_titv: TiTvCounts,
+    /// Monotonically increasing ID assigned to haplotype-reconciled clusters across contigs.
+    next_hap_group: u64,
 }
 
 fn vt_index(vt: VarType) -> usize {
@@ -352,26 +361,22 @@ fn vt_index(vt: VarType) -> usize {
 }
 
 impl ComparisonResult {
+    fn alloc_hap_group(&mut self) -> u64 {
+        self.next_hap_group += 1;
+        self.next_hap_group
+    }
+
     /// Compute all counts and Ti/Tv summaries from the final row categories. Call once after
     /// all comparison and haplotype reconciliation steps.
     pub fn finalize(&mut self) {
         let mut by_type = [ContingencyCounts::default(); 4];
-        for (i, n) in self.exact_shared.iter().enumerate() {
-            by_type[i].tp.a += n;
-            by_type[i].tp.b += n;
-        }
-        self.titv.a_pass = self.exact_shared_titv;
-        self.titv.b_pass = self.exact_shared_titv;
-        self.titv.shared_pass = self.exact_shared_titv;
-        self.titv.a_only_pass = TiTvCounts::default();
-        self.titv.b_only_pass = TiTvCounts::default();
+        self.titv = TiTvSummary::default();
 
         for row in &self.discordant {
             let (ha, hb) = (row.a.is_some(), row.b.is_some());
             let c = &mut by_type[vt_index(row.key.var_type())];
             match row.category {
-                Category::SharedPass => {}
-                Category::HapMatch => c.tp.add(ha, hb),
+                Category::SharedPass | Category::HapMatch => c.tp.add(ha, hb),
                 Category::GtMismatch | Category::HapGtMismatch => c.gt_mismatch.add(ha, hb),
                 Category::APassBFilt | Category::HapAPassBFilt => c.a_pass_b_filt.add(ha, hb),
                 Category::AFiltBPass | Category::HapAFiltBPass => c.a_filt_b_pass.add(ha, hb),
@@ -389,7 +394,9 @@ impl ComparisonResult {
                     self.titv.b_pass.add(is_ti);
                 }
                 match row.category {
-                    Category::HapMatch if ha => self.titv.shared_pass.add(is_ti),
+                    Category::SharedPass | Category::HapMatch if ha => {
+                        self.titv.shared_pass.add(is_ti)
+                    }
                     Category::AOnlyPass => self.titv.a_only_pass.add(is_ti),
                     Category::BOnlyPass => self.titv.b_only_pass.add(is_ti),
                     _ => {}
@@ -535,8 +542,10 @@ pub fn compare_contig(
     let b_idx = IntervalIndex::build(b_map);
 
     // Exact PASS/PASS genotype matches, in or out of --region (out-of-region ones are only
-    // haplotype context and are not counted).
+    // haplotype context and are not counted or emitted).
+    let chrom_arc: Arc<str> = Arc::from(chrom);
     let mut shared_pass: HashSet<VariantKey> = HashSet::new();
+    let mut shared_rows: Vec<DiscordantVariant> = Vec::new();
     let mut rows: Vec<ContigRow> = Vec::new();
 
     let mut all_keys: BTreeSet<&VariantKey> = BTreeSet::new();
@@ -571,10 +580,18 @@ pub fn compare_contig(
 
         if category == Category::SharedPass {
             if key_in_region {
-                result.exact_shared[vt_index(key.var_type())] += 1;
-                if let Some(is_ti) = key.is_transition() {
-                    result.exact_shared_titv.add(is_ti);
-                }
+                shared_rows.push(DiscordantVariant {
+                    chrom: Arc::clone(&chrom_arc),
+                    key: key.clone(),
+                    category,
+                    a: opt_a.map(SideCall::from_record),
+                    b: opt_b.map(SideCall::from_record),
+                    overlapping_other: Vec::new(),
+                    hap_group: None,
+                    dist_to_region_bound: dist_to_bound,
+                    dist_to_homopolymer: None,
+                    vep: None,
+                });
             }
             shared_pass.insert(key.clone());
             continue;
@@ -605,12 +622,13 @@ pub fn compare_contig(
 
         rows.push(ContigRow {
             row: DiscordantVariant {
-                chrom: chrom.to_string(),
+                chrom: Arc::clone(&chrom_arc),
                 key: key.clone(),
                 category,
                 a: opt_a.map(SideCall::from_record),
                 b: opt_b.map(SideCall::from_record),
                 overlapping_other,
+                hap_group: None,
                 dist_to_region_bound: dist_to_bound,
                 dist_to_homopolymer: None,
                 vep: None,
@@ -622,13 +640,17 @@ pub fn compare_contig(
     }
 
     if rows.is_empty() {
+        if !shared_rows.is_empty() {
+            let contig_start = result.discordant.len();
+            result.discordant.extend(shared_rows);
+            result.discordant[contig_start..].sort_by(|a, b| a.key.cmp(&b.key));
+        }
         return Ok(());
     }
 
     let mut group_in_region: Vec<bool> = Vec::new();
 
     // Phase 2: Local haplotype reconciliation across the 5 passes.
-    let report = result.haplotype.get_or_insert_with(HaplotypeReport::default);
     for (pass, group) in &PASSES {
         let a_vars = candidates(&rows, pass.a_cats, true);
         let b_vars = candidates(&rows, pass.b_cats, false);
@@ -637,12 +659,15 @@ pub fn compare_contig(
         } else {
             pass_context(pass, &rows, &shared_pass, a_map)
         };
-        let summary = match group {
-            PassGroup::Genotype => &mut report.genotype,
-            PassGroup::Allele => &mut report.allele,
-            PassGroup::Filtered => &mut report.filtered,
+        let matches = {
+            let report = result.haplotype.get_or_insert_with(HaplotypeReport::default);
+            let summary = match group {
+                PassGroup::Genotype => &mut report.genotype,
+                PassGroup::Allele => &mut report.allele,
+                PassGroup::Filtered => &mut report.filtered,
+            };
+            reconcile_contig(chrom, seq, &a_vars, &b_vars, &context, pass.mode, summary)
         };
-        let matches = reconcile_contig(chrom, seq, &a_vars, &b_vars, &context, pass.mode, summary);
 
         for m in matches {
             if m.a_ids.len() == 1 && m.b_ids.len() == 1 && m.a_ids[0] == m.b_ids[0] {
@@ -666,6 +691,7 @@ pub fn compare_contig(
             all_ids.dedup();
 
             let group_id = group_in_region.len();
+            let global_hap_group = result.alloc_hap_group();
             group_in_region.push(all_ids.iter().any(|&i| rows[i].in_region));
 
             for idx in all_ids {
@@ -686,6 +712,7 @@ pub fn compare_contig(
                 };
 
                 row.category = pass.target;
+                row.hap_group = Some(global_hap_group);
                 let two_sided = row.a.is_some() && row.b.is_some();
                 for (active, prefix, labels) in [(in_a, "b:", &b_labels), (in_b, "a:", &a_labels)] {
                     if active {
@@ -725,6 +752,7 @@ pub fn compare_contig(
     // Phase 4: Commit surviving rows, counting only in-region removed duplicates, and keep
     // out-of-region rows belonging to a haplotype match with an in-region member.
     let contig_start = result.discordant.len();
+    result.discordant.extend(shared_rows);
     for cr in rows {
         if cr.removed {
             if cr.in_region {
@@ -958,12 +986,13 @@ fn split_unmatched_side(
     let overlapping_other = overlaps(detached_other_idx);
     let (a, b) = if keep_a { (None, Some(detached)) } else { (Some(detached), None) };
     DiscordantVariant {
-        chrom: row.chrom.clone(),
+        chrom: Arc::clone(&row.chrom),
         key: row.key.clone(),
         category,
         a,
         b,
         overlapping_other,
+        hap_group: None,
         dist_to_region_bound: row.dist_to_region_bound,
         dist_to_homopolymer: None,
         vep: None,
