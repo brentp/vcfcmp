@@ -109,7 +109,7 @@ cat > "$OUT/gnomad.exomes.$VERSION.json" <<EOF
     {"field": "AF", "alias": "${PREFIX}_af", "multiplier": 2000000},
     {"field": "AF_popmax", "alias": "${PREFIX}_popmax_af", "multiplier": 2000000},
     {"field": "nhomalt", "alias": "${PREFIX}_nhomalt"},
-    {"field": "FILTER", "alias": "${PREFIX}_filter", "missing_string": "PASS"},
+    {"field": "FILTER", "alias": "${PREFIX}_filter"},
 ]
 EOF
 
