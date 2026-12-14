@@ -25,6 +25,7 @@ vcfcmp snpindel \
 - Add `--normalize` if inputs contain multiallelic `1/2` calls (runs `bcftools norm -m -any -f <fasta>`).
 - Use `--sample <name>` (or `--sample-a` / `--sample-b`) for multi-sample VCFs.
 - VAF is auto-detected by default (`FORMAT/VAF` → `FORMAT/AF` → `FORMAT/AD` → `FORMAT/AO+RO/DP` → `INFO/VAF`, plus `INFO/AF` for site-only VCFs) and written as `a_vaf`/`b_vaf`; override with `--vaf`, `--vaf-a`, or `--vaf-b` (e.g., `--vaf-a INFO:AF --vaf-b FORMAT:AD`).
+- For somatic callers (or any input without genotypes), pass `--missing-gt vaf`: records with no `FORMAT/GT` or an all-missing GT (`./.`) are kept, and wherever either side lacks a genotype (site-only included) calls match when their VAFs agree under the same bin + wiggle rules as `vcfcmp report` (`--vaf-bins`, `--vaf-wiggle-frac`, `--vaf-wiggle-max`); disagreeing VAFs are reported as `gt_mismatch` / `hap_gt_mismatch`. This also allows a site-only VCF vs a sample VCF. Calls genotyped on both sides are still compared by GT. Note that all VAFs at or above the last bin edge agree, so add higher edges (e.g. `--vaf-bins 0.05,0.1,0.2,0.4,0.6`) for finer checks.
 - Add `--vep --vep-cfg "homo_sapiens GRCh38" --vep-release 116` to annotate discordant variants in-process with the embedded `vep-rs` engine (defaults to `$VEP_CACHE_DIR` or `~/.vep`, override with `--vep-cache-dir`). You can also invoke `vcfcmp vep --help` directly.
 
 ### Aggregated VAF & Region Report

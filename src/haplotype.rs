@@ -343,7 +343,11 @@ fn prepare_context(
                 let (start, end, repl) = v.key.minimal_edit();
                 PreparedVar {
                     var: v.clone(),
-                    edit: Edit { start, end, repl: repl.to_vec() },
+                    edit: Edit {
+                        start,
+                        end,
+                        repl: repl.to_vec(),
+                    },
                     includable: false,
                     context: true,
                 }
@@ -410,24 +414,37 @@ impl ContextIndex {
             Vec::with_capacity(ctx.a.len() + ctx.b.len() + ctx.groups.len());
         for (i, v) in ctx.a.iter().enumerate() {
             let (start, stop) = v.key.span();
-            ivs.push(Interval { start, stop, val: CtxEntry::A(i) });
+            ivs.push(Interval {
+                start,
+                stop,
+                val: CtxEntry::A(i),
+            });
         }
         for (i, v) in ctx.b.iter().enumerate() {
             let (start, stop) = v.key.span();
-            ivs.push(Interval { start, stop, val: CtxEntry::B(i) });
+            ivs.push(Interval {
+                start,
+                stop,
+                val: CtxEntry::B(i),
+            });
         }
         for (gi, g) in ctx.groups.iter().enumerate() {
-            let (start, stop) = g
-                .a
-                .iter()
-                .chain(&g.b)
-                .map(|v| v.key.span())
-                .fold((u64::MAX, 0), |(lo, hi), (s, e)| (lo.min(s), hi.max(e)));
+            let (start, stop) =
+                g.a.iter()
+                    .chain(&g.b)
+                    .map(|v| v.key.span())
+                    .fold((u64::MAX, 0), |(lo, hi), (s, e)| (lo.min(s), hi.max(e)));
             if start < stop {
-                ivs.push(Interval { start, stop, val: CtxEntry::Group(gi) });
+                ivs.push(Interval {
+                    start,
+                    stop,
+                    val: CtxEntry::Group(gi),
+                });
             }
         }
-        Self { lapper: Lapper::new(ivs) }
+        Self {
+            lapper: Lapper::new(ivs),
+        }
     }
 
     /// Widen `[start, end)` until no overlapping indexed entry extends it; `None` if the span
@@ -440,7 +457,9 @@ impl ContextIndex {
             let next = self
                 .lapper
                 .find(start, end)
-                .fold((start, end), |(lo, hi), iv| (lo.min(iv.start), hi.max(iv.stop)));
+                .fold((start, end), |(lo, hi), iv| {
+                    (lo.min(iv.start), hi.max(iv.stop))
+                });
             if next == (start, end) {
                 return Some(next);
             }
@@ -574,8 +593,20 @@ impl Residue {
         };
         let a_len = pa.len() + da.len();
         let b_len = pb.len() + db.len();
-        let a_at = |k: usize| if k < pa.len() { pa[k] } else { da[k - pa.len()] };
-        let b_at = |k: usize| if k < pb.len() { pb[k] } else { db[k - pb.len()] };
+        let a_at = |k: usize| {
+            if k < pa.len() {
+                pa[k]
+            } else {
+                da[k - pa.len()]
+            }
+        };
+        let b_at = |k: usize| {
+            if k < pb.len() {
+                pb[k]
+            } else {
+                db[k - pb.len()]
+            }
+        };
         let common = a_len.min(b_len);
         for k in 0..common {
             if a_at(k) != b_at(k) {
@@ -665,7 +696,8 @@ impl JointSearch<'_> {
             // It is still matched by the allele-level pass.
             GenotypeClass::HaploidAlt
             | GenotypeClass::HalfCall
-            | GenotypeClass::Polyploid { .. } => &[],
+            | GenotypeClass::Polyploid { .. }
+            | GenotypeClass::Missing => &[],
         }
     }
 
@@ -1074,8 +1106,18 @@ fn build_clusters(
         B,
     }
     let mut tagged: Vec<(u64, u64, Side, usize)> = Vec::with_capacity(a_vars.len() + b_vars.len());
-    tagged.extend(a_spans.iter().enumerate().map(|(i, &(s, e))| (s, e, Side::A, i)));
-    tagged.extend(b_spans.iter().enumerate().map(|(i, &(s, e))| (s, e, Side::B, i)));
+    tagged.extend(
+        a_spans
+            .iter()
+            .enumerate()
+            .map(|(i, &(s, e))| (s, e, Side::A, i)),
+    );
+    tagged.extend(
+        b_spans
+            .iter()
+            .enumerate()
+            .map(|(i, &(s, e))| (s, e, Side::B, i)),
+    );
     tagged.sort_unstable_by_key(|&(s, e, _, _)| (s, e));
 
     let mut clusters = Vec::new();
@@ -1090,7 +1132,11 @@ fn build_clusters(
             }
             Some(bounds) => {
                 if !cur_a.is_empty() && !cur_b.is_empty() {
-                    clusters.push((std::mem::take(&mut cur_a), std::mem::take(&mut cur_b), bounds));
+                    clusters.push((
+                        std::mem::take(&mut cur_a),
+                        std::mem::take(&mut cur_b),
+                        bounds,
+                    ));
                 } else {
                     cur_a.clear();
                     cur_b.clear();
@@ -1195,7 +1241,12 @@ mod tests {
         }
     }
 
-    fn allele(a: &[HapVariant], b: &[HapVariant], start: u64, seq: &[u8]) -> Option<HaplotypeMatch> {
+    fn allele(
+        a: &[HapVariant],
+        b: &[HapVariant],
+        start: u64,
+        seq: &[u8],
+    ) -> Option<HaplotypeMatch> {
         match reconcile_cluster_with_ref_outcome(
             a,
             b,
@@ -1300,7 +1351,8 @@ mod tests {
             hv(1, 100, "ATG", "A", GenotypeClass::Het),
         ];
         let b2 = vec![hv(10, 100, "ATG", "G", GenotypeClass::Het)];
-        let m2 = reconcile_cluster_with_ref(&a2, &b2, 100, ref_seq).expect("expected SNP+DEL match");
+        let m2 =
+            reconcile_cluster_with_ref(&a2, &b2, 100, ref_seq).expect("expected SNP+DEL match");
         assert_eq!(m2.a_ids, vec![0, 1]);
         assert_eq!(m2.b_ids, vec![10]);
     }
@@ -1310,7 +1362,8 @@ mod tests {
         let ref_seq = b"CAAAAAAGTTTT";
         let a = vec![hv(0, 100, "CA", "C", GenotypeClass::Het)];
         let b = vec![hv(10, 105, "AA", "A", GenotypeClass::Het)];
-        let m = reconcile_cluster_with_ref(&a, &b, 100, ref_seq).expect("expected shifted indel match");
+        let m =
+            reconcile_cluster_with_ref(&a, &b, 100, ref_seq).expect("expected shifted indel match");
         assert_eq!(m.a_ids, vec![0]);
         assert_eq!(m.b_ids, vec![10]);
 
@@ -1336,13 +1389,17 @@ mod tests {
             hv_shared(0, 99, 100, "A", "G", GenotypeClass::Het),
             hv(2, 100, "AC", "GT", GenotypeClass::Het),
         ];
-        let m = reconcile_cluster_with_ref(&a, &b, 100, ref_seq).expect("expected compound gt match");
+        let m =
+            reconcile_cluster_with_ref(&a, &b, 100, ref_seq).expect("expected compound gt match");
         assert_eq!(m.a_ids, vec![0, 1]);
         assert_eq!(m.b_ids, vec![0, 2]);
 
         let a_iso = vec![hv_shared(0, 99, 100, "A", "G", GenotypeClass::Het)];
         let b_iso = vec![hv_shared(0, 99, 100, "A", "G", GenotypeClass::HomAlt)];
-        assert_eq!(reconcile_cluster_with_ref(&a_iso, &b_iso, 100, ref_seq), None);
+        assert_eq!(
+            reconcile_cluster_with_ref(&a_iso, &b_iso, 100, ref_seq),
+            None
+        );
     }
 
     #[test]
@@ -1397,7 +1454,11 @@ mod tests {
     #[test]
     fn test_context_variants_change_haplotype_equivalence() {
         // 0-based: 10 = C, 11..15 = AAAA, 15 = G.
-        let seq = load_chr1(&format!("{}CAAAAG{}", "ACGT".repeat(2) + "AC", "TC".repeat(20)));
+        let seq = load_chr1(&format!(
+            "{}CAAAAG{}",
+            "ACGT".repeat(2) + "AC",
+            "TC".repeat(20)
+        ));
         let shared_snp = |gt: GenotypeClass| HapContext {
             a: vec![hv_shared(100, 0, 12, "A", "T", gt.clone())],
             b: vec![hv_shared(200, 0, 12, "A", "T", gt)],
@@ -1415,7 +1476,10 @@ mod tests {
         assert!(run(&shared_snp(GenotypeClass::HomAlt), MatchMode::Genotype).is_empty());
         assert!(run(&shared_snp(GenotypeClass::HomAlt), MatchMode::Allele).is_empty());
         // With a het SNP the deletion can sit on the other haplotype, so they still match.
-        assert_eq!(run(&shared_snp(GenotypeClass::Het), MatchMode::Genotype).len(), 1);
+        assert_eq!(
+            run(&shared_snp(GenotypeClass::Het), MatchMode::Genotype).len(),
+            1
+        );
 
         // A context variant that overlaps a candidate's edit is skipped rather than killing the
         // cluster: a one-sided context SNP inside A's deleted base.
@@ -1442,7 +1506,15 @@ mod tests {
         ];
 
         let mut summary = HaplotypeSummary::default();
-        let matches = reconcile_contig("chr1", Some(&seq), &a, &b, &HapContext::default(), MatchMode::Genotype, &mut summary);
+        let matches = reconcile_contig(
+            "chr1",
+            Some(&seq),
+            &a,
+            &b,
+            &HapContext::default(),
+            MatchMode::Genotype,
+            &mut summary,
+        );
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].a_ids, vec![0, 1, 2]);
         assert_eq!(matches[0].b_ids, vec![10, 11]);
@@ -1461,13 +1533,35 @@ mod tests {
         let b_ins = vec![hv(11, 120, "C", "CAC", GenotypeClass::HomAlt)];
 
         let mut summary = HaplotypeSummary::default();
-        let m = reconcile_contig("chr1", Some(&seq), &a, &b, &HapContext::default(), MatchMode::Genotype, &mut summary);
+        let m = reconcile_contig(
+            "chr1",
+            Some(&seq),
+            &a,
+            &b,
+            &HapContext::default(),
+            MatchMode::Genotype,
+            &mut summary,
+        );
         assert_eq!(m.len(), 1);
-        assert_eq!((m[0].a_ids.clone(), m[0].b_ids.clone()), (vec![0], vec![10]));
+        assert_eq!(
+            (m[0].a_ids.clone(), m[0].b_ids.clone()),
+            (vec![0], vec![10])
+        );
 
-        let m = reconcile_contig("chr1", Some(&seq), &a_ins, &b_ins, &HapContext::default(), MatchMode::Genotype, &mut summary);
+        let m = reconcile_contig(
+            "chr1",
+            Some(&seq),
+            &a_ins,
+            &b_ins,
+            &HapContext::default(),
+            MatchMode::Genotype,
+            &mut summary,
+        );
         assert_eq!(m.len(), 1);
-        assert_eq!((m[0].a_ids.clone(), m[0].b_ids.clone()), (vec![1], vec![11]));
+        assert_eq!(
+            (m[0].a_ids.clone(), m[0].b_ids.clone()),
+            (vec![1], vec![11])
+        );
     }
 
     #[test]
@@ -1476,7 +1570,15 @@ mod tests {
         let b = vec![hv(10, 1, "CG", "TA", GenotypeClass::Het)];
 
         let mut summary = HaplotypeSummary::default();
-        let matches = reconcile_contig("chr1", None, &a, &b, &HapContext::default(), MatchMode::Genotype, &mut summary);
+        let matches = reconcile_contig(
+            "chr1",
+            None,
+            &a,
+            &b,
+            &HapContext::default(),
+            MatchMode::Genotype,
+            &mut summary,
+        );
         assert!(matches.is_empty());
         assert_eq!(summary.contigs_missing_in_fasta, vec!["chr1".to_string()]);
         assert_eq!(summary.unevaluated_a_variants, 1);
@@ -1489,7 +1591,13 @@ mod tests {
             .map(|i| {
                 let r = ref_seq[i * 2] as char;
                 let alt = if r == 'A' { "G" } else { "A" };
-                hv(i, 100 + (i as u64) * 2, &r.to_string(), alt, GenotypeClass::Het)
+                hv(
+                    i,
+                    100 + (i as u64) * 2,
+                    &r.to_string(),
+                    alt,
+                    GenotypeClass::Het,
+                )
             })
             .collect();
         let b_one = vec![hv(10, 100, "A", "G", GenotypeClass::Het)];
@@ -1590,10 +1698,7 @@ mod tests {
             canonical_edit(&seq, &t_del1),
             canonical_edit(&seq, &t_del1_right)
         );
-        assert_ne!(
-            canonical_edit(&seq, &t_del1),
-            canonical_edit(&seq, &t_del2)
-        );
+        assert_ne!(canonical_edit(&seq, &t_del1), canonical_edit(&seq, &t_del2));
 
         // REF mismatch returns None.
         let bad_ref = VariantKey {
@@ -1609,7 +1714,11 @@ mod tests {
         // 1) Atomic group pull-in: 0-based 10..19 = CCCAAAAAA, 19 = G.
         //    Group matches 12:CA>C (A) <-> 17:AA>A (B). Candidates at [11, 13) only touch
         //    12:CA>C, so both members must be pulled in together rather than only A's half.
-        let seq1 = load_chr1(&format!("{}CCCAAAAAAG{}", "ACGT".repeat(2) + "AC", "TC".repeat(10)));
+        let seq1 = load_chr1(&format!(
+            "{}CCCAAAAAAG{}",
+            "ACGT".repeat(2) + "AC",
+            "TC".repeat(10)
+        ));
         let ctx1 = HapContext {
             a: vec![],
             b: vec![],
@@ -1624,9 +1733,20 @@ mod tests {
         ];
         let b1 = vec![hv(10, 11, "CC", "TT", GenotypeClass::HomAlt)];
         let mut s1 = HaplotypeSummary::default();
-        let m1 = reconcile_contig("chr1", Some(&seq1), &a1, &b1, &ctx1, MatchMode::Allele, &mut s1);
+        let m1 = reconcile_contig(
+            "chr1",
+            Some(&seq1),
+            &a1,
+            &b1,
+            &ctx1,
+            MatchMode::Allele,
+            &mut s1,
+        );
         assert_eq!(m1.len(), 1);
-        assert_eq!((m1[0].a_ids.clone(), m1[0].b_ids.clone()), (vec![0, 1], vec![10]));
+        assert_eq!(
+            (m1[0].a_ids.clone(), m1[0].b_ids.clone()),
+            (vec![0, 1], vec![10])
+        );
 
         // 2) Diploid-only prior-pass group (compound het) sits inside a MatchMode::Allele cluster
         //    window: it cannot be squashed onto ploidy 1 without diverging, so it must be omitted
@@ -1653,13 +1773,28 @@ mod tests {
         ];
         let b2 = vec![hv(10, 12, "AC", "GT", GenotypeClass::HomAlt)];
         let mut s2 = HaplotypeSummary::default();
-        let m2 = reconcile_contig("chr1", Some(&seq2), &a2, &b2, &ctx2, MatchMode::Allele, &mut s2);
+        let m2 = reconcile_contig(
+            "chr1",
+            Some(&seq2),
+            &a2,
+            &b2,
+            &ctx2,
+            MatchMode::Allele,
+            &mut s2,
+        );
         assert_eq!(m2.len(), 1);
-        assert_eq!((m2[0].a_ids.clone(), m2[0].b_ids.clone()), (vec![0, 1], vec![10]));
+        assert_eq!(
+            (m2[0].a_ids.clone(), m2[0].b_ids.clone()),
+            (vec![0, 1], vec![10])
+        );
 
         // 3) Fixpoint window widening: candidates at [10, 12) touch group [11, 15) (11:CA>C vs
         //    13:GA>G), which only agrees once paired context 13:G>A is also pulled in.
-        let seq3 = load_chr1(&format!("{}CCAGA{}", "ACGT".repeat(2) + "AC", "TC".repeat(10)));
+        let seq3 = load_chr1(&format!(
+            "{}CCAGA{}",
+            "ACGT".repeat(2) + "AC",
+            "TC".repeat(10)
+        ));
         let ctx3 = HapContext {
             a: vec![hv_shared(100, 0, 13, "G", "A", GenotypeClass::HomAlt)],
             b: vec![hv_shared(200, 0, 13, "G", "A", GenotypeClass::HomAlt)],
@@ -1674,8 +1809,19 @@ mod tests {
         ];
         let b3 = vec![hv(10, 10, "CC", "TT", GenotypeClass::HomAlt)];
         let mut s3 = HaplotypeSummary::default();
-        let m3 = reconcile_contig("chr1", Some(&seq3), &a3, &b3, &ctx3, MatchMode::Allele, &mut s3);
+        let m3 = reconcile_contig(
+            "chr1",
+            Some(&seq3),
+            &a3,
+            &b3,
+            &ctx3,
+            MatchMode::Allele,
+            &mut s3,
+        );
         assert_eq!(m3.len(), 1);
-        assert_eq!((m3[0].a_ids.clone(), m3[0].b_ids.clone()), (vec![0, 1], vec![10]));
+        assert_eq!(
+            (m3[0].a_ids.clone(), m3[0].b_ids.clone()),
+            (vec![0, 1], vec![10])
+        );
     }
 }

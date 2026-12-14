@@ -54,9 +54,7 @@ impl RegionSet {
             };
 
             if start_1 == 0 {
-                bail!(
-                    "Region '{token}' uses 1-based coordinates, so start must be >= 1 (got 0)"
-                );
+                bail!("Region '{token}' uses 1-based coordinates, so start must be >= 1 (got 0)");
             }
             if start_1 > end_1 {
                 bail!("Region '{token}' has start ({start_1}) > end ({end_1})");
@@ -89,9 +87,8 @@ impl RegionSet {
 
         let mut raw: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
         for (line_idx, line) in reader.lines().enumerate() {
-            let line = line.with_context(|| {
-                format!("Error reading line {} of {:?}", line_idx + 1, path)
-            })?;
+            let line =
+                line.with_context(|| format!("Error reading line {} of {:?}", line_idx + 1, path))?;
             let trimmed = line.trim();
             if trimmed.is_empty()
                 || trimmed.starts_with('#')
@@ -101,19 +98,23 @@ impl RegionSet {
                 continue;
             }
             let mut fields = trimmed.split_whitespace();
-            let chrom = fields.next().with_context(|| {
-                format!("Missing chrom on line {} of {:?}", line_idx + 1, path)
-            })?;
+            let chrom = fields
+                .next()
+                .with_context(|| format!("Missing chrom on line {} of {:?}", line_idx + 1, path))?;
             let start: u64 = fields
                 .next()
                 .with_context(|| format!("Missing start on line {} of {:?}", line_idx + 1, path))?
                 .parse()
-                .with_context(|| format!("Invalid BED start on line {} of {:?}", line_idx + 1, path))?;
+                .with_context(|| {
+                    format!("Invalid BED start on line {} of {:?}", line_idx + 1, path)
+                })?;
             let end: u64 = fields
                 .next()
                 .with_context(|| format!("Missing end on line {} of {:?}", line_idx + 1, path))?
                 .parse()
-                .with_context(|| format!("Invalid BED end on line {} of {:?}", line_idx + 1, path))?;
+                .with_context(|| {
+                    format!("Invalid BED end on line {} of {:?}", line_idx + 1, path)
+                })?;
 
             if start > end {
                 bail!(
@@ -434,8 +435,7 @@ fn read_labeled_bed(
     col_1based: usize,
     max_labels: usize,
 ) -> Result<LabeledBedEntries> {
-    let file =
-        File::open(path).with_context(|| format!("Failed to open BED file {:?}", path))?;
+    let file = File::open(path).with_context(|| format!("Failed to open BED file {:?}", path))?;
     let mut buf = BufReader::new(file);
     let is_gz = buf.fill_buf()?.starts_with(&[0x1f, 0x8b]);
     let reader: Box<dyn BufRead> = if is_gz {
@@ -449,8 +449,8 @@ fn read_labeled_bed(
     let mut by_label: HashMap<String, HashMap<String, Vec<(u64, u64)>>> = HashMap::new();
 
     for (line_idx, line) in reader.lines().enumerate() {
-        let line = line
-            .with_context(|| format!("Error reading line {} of {:?}", line_idx + 1, path))?;
+        let line =
+            line.with_context(|| format!("Error reading line {} of {:?}", line_idx + 1, path))?;
         let trimmed = line.trim();
         if trimmed.is_empty()
             || trimmed.starts_with('#')
@@ -603,9 +603,7 @@ mod tests {
         assert_eq!(hits, vec![false, false]);
 
         // col3 is rejected
-        assert!(
-            RegionIndex::from_specs(&[format!("col3:{}", bed.to_str().unwrap())], 50).is_err()
-        );
+        assert!(RegionIndex::from_specs(&[format!("col3:{}", bed.to_str().unwrap())], 50).is_err());
 
         // > 50 distinct labels fails fast by default
         let big_bed = dir.path().join("too_many.bed");
@@ -622,8 +620,8 @@ mod tests {
         assert!(err.to_string().contains("more than 50 distinct labels"));
 
         // Raising max_labels succeeds
-        let ok = RegionIndex::from_specs(&[format!("col4:{}", big_bed.to_str().unwrap())], 60)
-            .unwrap();
+        let ok =
+            RegionIndex::from_specs(&[format!("col4:{}", big_bed.to_str().unwrap())], 60).unwrap();
         assert_eq!(ok.len(), 51);
     }
 }

@@ -9,7 +9,7 @@ use crate::cli::SnpIndelArgs;
 use crate::compare::{Category, ComparisonResult, ContingencyCounts, SidePair, TiTvCounts};
 use crate::haplotype::HaplotypeSummary;
 use crate::reader::{ReadStats, SampleMode};
-use crate::vaf::{VafSpec, format_vaf};
+use crate::vaf::{VafBins, VafSpec, format_vaf};
 
 pub struct ReportMetadata<'a> {
     pub args: &'a SnpIndelArgs,
@@ -18,6 +18,8 @@ pub struct ReportMetadata<'a> {
     pub vaf_b: &'a VafSpec,
     pub a_stats: &'a ReadStats,
     pub b_stats: &'a ReadStats,
+    /// VAF bins used with `--missing-gt vaf`.
+    pub missing_gt_vaf: Option<&'a VafBins>,
 }
 
 /// Rows shown in the stratified tables: ALL, SNP, INDEL, plus MNV/OTHER when present.
@@ -52,7 +54,10 @@ fn hap_pass_line(s: &mut String, label: &str, target: &str, hs: &HaplotypeSummar
         );
         let mut reasons = Vec::new();
         if hs.clusters_skipped_too_large > 0 {
-            reasons.push(format!("{} cluster(s) hit size/state cap", hs.clusters_skipped_too_large));
+            reasons.push(format!(
+                "{} cluster(s) hit size/state cap",
+                hs.clusters_skipped_too_large
+            ));
         }
         if hs.clusters_skipped_ref_mismatch > 0 {
             reasons.push(format!(
@@ -77,12 +82,29 @@ fn hap_pass_line(s: &mut String, label: &str, target: &str, hs: &HaplotypeSummar
 pub fn format_summary_md(result: &ComparisonResult, meta: &ReportMetadata<'_>) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "# vcfcmp snpindel summary\n");
-    let _ = writeln!(s, "- **VCF A (reference/truth):** `{}`", meta.args.a_vcf.display());
+    let _ = writeln!(
+        s,
+        "- **VCF A (reference/truth):** `{}`",
+        meta.args.a_vcf.display()
+    );
     let _ = writeln!(s, "- **VCF B (query):** `{}`", meta.args.b_vcf.display());
     let _ = writeln!(s, "- **Reference FASTA:** `{}`", meta.args.fasta.display());
     match meta.sample_mode {
         SampleMode::SiteOnly => {
             let _ = writeln!(s, "- **Comparison mode:** site-only (no sample columns)");
+        }
+        SampleMode::Mixed {
+            a_idx, sample_name, ..
+        } => {
+            let (sample_side, site_side) = if a_idx.is_some() {
+                ("A", "B")
+            } else {
+                ("B", "A")
+            };
+            let _ = writeln!(
+                s,
+                "- **Comparison mode:** {sample_side} sample `{sample_name}` vs site-only {site_side} (VAFs compared)"
+            );
         }
         SampleMode::Samples { a_name, b_name, .. } => {
             if a_name == b_name {
@@ -141,7 +163,12 @@ pub fn format_summary_md(result: &ComparisonResult, meta: &ReportMetadata<'_>) -
             );
         }
         let _ = writeln!(s, "{msg}");
-        hap_pass_line(&mut s, "genotype-level (PASS vs PASS)", "hap_match", &hr.genotype);
+        hap_pass_line(
+            &mut s,
+            "genotype-level (PASS vs PASS)",
+            "hap_match",
+            &hr.genotype,
+        );
         hap_pass_line(
             &mut s,
             "allele-level (PASS vs PASS, genotype ignored)",
@@ -191,10 +218,21 @@ pub fn format_summary_md(result: &ComparisonResult, meta: &ReportMetadata<'_>) -
             result.dedup_alt_reps.a, result.dedup_alt_reps.b
         );
     }
+    if let Some(bins) = meta.missing_gt_vaf {
+        let _ = writeln!(
+            s,
+            "- **Missing genotypes (`--missing-gt vaf`):** where either side lacks a genotype, calls match when VAFs agree (bins {}, wiggle min({}, {} × edge)); kept no-GT records: A={}, B={}",
+            bins.labels[..bins.numeric_bins()].join(", "),
+            bins.wiggle_max,
+            bins.wiggle_frac,
+            meta.a_stats.kept_missing_gt,
+            meta.b_stats.kept_missing_gt
+        );
+    }
     if meta.a_stats.missing_gt > 0 || meta.b_stats.missing_gt > 0 {
         let _ = writeln!(
             s,
-            "- **Skipped records without FORMAT/GT:** A={}, B={}",
+            "- **Skipped records without FORMAT/GT:** A={}, B={} (keep them with `--missing-gt vaf`)",
             meta.a_stats.missing_gt, meta.b_stats.missing_gt
         );
     }
@@ -240,12 +278,9 @@ pub fn format_summary_md(result: &ComparisonResult, meta: &ReportMetadata<'_>) -
     let _ = writeln!(s, "\n## Category Breakdown\n");
     let _ = writeln!(
         s,
-        "| Type | GT= (PASS) | GT Mismatch (PASS) | A-only (PASS) | B-only (PASS) | A=PASS / B=Filt | A=Filt / B=PASS | Both Filt | A-only (Filt) | B-only (Filt) | Jaccard |"
+        "| Type | GT=<br>(PASS) | GT<br>Mismatch<br>(PASS) | A-only<br>(PASS) | B-only<br>(PASS) | A=PASS /<br>B=Filt | A=Filt /<br>B=PASS | Both<br>Filt | A-only<br>(Filt) | B-only<br>(Filt) | Jaccard |"
     );
-    let _ = writeln!(
-        s,
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
-    );
+    let _ = writeln!(s, "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     for (label, c) in &rows {
         let _ = writeln!(
             s,
@@ -266,7 +301,10 @@ pub fn format_summary_md(result: &ComparisonResult, meta: &ReportMetadata<'_>) -
 
     let _ = writeln!(s, "\n## Overall A × B Matrix (ALL Variants)\n");
     let a = &result.all;
-    let _ = writeln!(s, "| A / B | B = PASS | B = Filtered | B = Absent | Row Total |");
+    let _ = writeln!(
+        s,
+        "| A / B | B = PASS | B = Filtered | B = Absent | Row Total |"
+    );
     let _ = writeln!(s, "|---|---:|---:|---:|---:|");
     // Rows count A's variants and columns count B's variants (they differ only for N-to-M
     // haplotype matches).
@@ -284,7 +322,11 @@ pub fn format_summary_md(result: &ComparisonResult, meta: &ReportMetadata<'_>) -
     let grand_total_cell = if balanced {
         format!("{}", a_pass_row + a_filt_row + a_abs_row)
     } else {
-        format!("A: {} / B: {}", a_pass_row + a_filt_row, b_pass_col + b_filt_col)
+        format!(
+            "A: {} / B: {}",
+            a_pass_row + a_filt_row,
+            b_pass_col + b_filt_col
+        )
     };
     let pass_pass = SidePair {
         a: a.tp.a + a.gt_mismatch.a,
@@ -321,11 +363,18 @@ pub fn format_summary_md(result: &ComparisonResult, meta: &ReportMetadata<'_>) -
 
     if !result.snp.is_empty() {
         let _ = writeln!(s, "\n## SNP Ti/Tv Summary (PASS)\n");
-        let _ = writeln!(s, "| Subset | Transitions (Ti) | Transversions (Tv) | Ti/Tv |");
+        let _ = writeln!(
+            s,
+            "| Subset | Transitions (Ti) | Transversions (Tv) | Ti/Tv |"
+        );
         let _ = writeln!(s, "|---|---:|---:|---:|");
         write_titv_row(&mut s, "A PASS", &result.titv.a_pass);
         write_titv_row(&mut s, "B PASS", &result.titv.b_pass);
-        write_titv_row(&mut s, "Shared PASS (GT=, A side)", &result.titv.shared_pass);
+        write_titv_row(
+            &mut s,
+            "Shared PASS (GT=, A side)",
+            &result.titv.shared_pass,
+        );
         write_titv_row(&mut s, "A-only PASS", &result.titv.a_only_pass);
         write_titv_row(&mut s, "B-only PASS", &result.titv.b_only_pass);
     }
@@ -376,7 +425,12 @@ pub fn format_summary_md(result: &ComparisonResult, meta: &ReportMetadata<'_>) -
     let _ = writeln!(s, "\n## Notes\n");
     let _ = writeln!(
         s,
-        "- Missing FILTER (`.`) is treated as `PASS`. Non-carrier genotypes (`0/0`, `./.`) and symbolic `*`/`<NON_REF>` alleles are ignored."
+        "- Missing FILTER (`.`) is treated as `PASS`. Non-carrier genotypes (`0/0`{}) and symbolic `*`/`<NON_REF>` alleles are ignored.",
+        if meta.missing_gt_vaf.is_some() {
+            "; `./.` is kept and compared by VAF"
+        } else {
+            ", `./.`"
+        }
     );
     let _ = writeln!(
         s,
@@ -403,6 +457,126 @@ pub fn format_summary_md(result: &ComparisonResult, meta: &ReportMetadata<'_>) -
     s
 }
 
+/// Pad every markdown table in `md` to fixed-width columns so it reads well as plain text (it
+/// still renders as the same markdown). Columns whose separator is `---:` are right-aligned.
+/// Header cells are split at `<br>` and stacked bottom-aligned over several lines, which is for
+/// the terminal only; replace `<br>` with a space first for a markdown file.
+pub fn align_markdown_tables(md: &str) -> String {
+    let mut out = String::with_capacity(md.len() * 2);
+    let lines: Vec<&str> = md.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        if !is_table_line(lines[i]) {
+            out.push_str(lines[i]);
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < lines.len() && is_table_line(lines[i]) {
+            i += 1;
+        }
+        out.push_str(&align_table(&lines[start..i]));
+    }
+    out
+}
+
+fn is_table_line(line: &str) -> bool {
+    let t = line.trim();
+    t.len() >= 2 && t.starts_with('|') && t.ends_with('|')
+}
+
+fn table_cells(line: &str) -> Vec<String> {
+    let t = line.trim();
+    t[1..t.len() - 1]
+        .split('|')
+        .map(|c| c.trim().to_string())
+        .collect()
+}
+
+fn is_separator_row(cells: &[String]) -> bool {
+    cells.iter().all(|c| {
+        let c = c.trim_end_matches(':');
+        !c.is_empty() && c.chars().all(|ch| ch == '-')
+    })
+}
+
+/// Align one table: a header row (stacked at `<br>`), a `---` / `---:` separator, then
+/// single-line body rows. Anything else is left as is.
+fn align_table(lines: &[&str]) -> String {
+    let mut rows: Vec<Vec<String>> = lines.iter().map(|l| table_cells(l)).collect();
+    let ncols = rows[0].len();
+    if rows.len() < 2 || !is_separator_row(&rows[1]) || rows.iter().any(|r| r.len() != ncols) {
+        return lines.iter().map(|l| format!("{l}\n")).collect();
+    }
+    let body = rows.split_off(2);
+    let right: Vec<bool> = rows[1].iter().map(|c| c.ends_with(':')).collect();
+
+    // Stack header cells bottom-aligned: a cell with fewer parts is padded with blanks on top.
+    let parts: Vec<Vec<&str>> = rows[0]
+        .iter()
+        .map(|c| c.split("<br>").map(str::trim).collect())
+        .collect();
+    let height = parts.iter().map(Vec::len).max().unwrap_or(1);
+    let header: Vec<Vec<&str>> = (0..height)
+        .map(|line| {
+            parts
+                .iter()
+                .map(|p| {
+                    if line + p.len() < height {
+                        ""
+                    } else {
+                        p[line + p.len() - height]
+                    }
+                })
+                .collect()
+        })
+        .collect();
+
+    let mut widths = vec![3usize; ncols];
+    let body_cells = body
+        .iter()
+        .map(|r| r.iter().map(String::as_str).collect::<Vec<_>>());
+    for row in header.iter().cloned().chain(body_cells) {
+        for (w, cell) in widths.iter_mut().zip(row) {
+            *w = (*w).max(cell.chars().count());
+        }
+    }
+
+    let mut out = String::new();
+    let mut push_row = |cells: Vec<&str>| {
+        out.push('|');
+        for ((&w, &r), cell) in widths.iter().zip(&right).zip(cells) {
+            let pad = " ".repeat(w - cell.chars().count());
+            let _ = if r {
+                write!(out, " {pad}{cell} |")
+            } else {
+                write!(out, " {cell}{pad} |")
+            };
+        }
+        out.push('\n');
+    };
+    for row in &header {
+        push_row(row.clone());
+    }
+    let sep: Vec<String> = widths
+        .iter()
+        .zip(&right)
+        .map(|(&w, &r)| {
+            if r {
+                format!("{}:", "-".repeat(w - 1))
+            } else {
+                "-".repeat(w)
+            }
+        })
+        .collect();
+    push_row(sep.iter().map(String::as_str).collect());
+    for row in &body {
+        push_row(row.iter().map(String::as_str).collect());
+    }
+    out
+}
+
 fn write_tsv_breakdown_table<F>(
     s: &mut String,
     heading: &str,
@@ -417,7 +591,7 @@ fn write_tsv_breakdown_table<F>(
     let _ = writeln!(s, "\n## {heading}\n");
     let _ = writeln!(
         s,
-        "| {first_col} | Hap Match | GT Mismatch | A-only (PASS) | B-only (PASS) | A=PASS / B=Filt | A=Filt / B=PASS | Other (Filt) | Total |"
+        "| {first_col} | Hap<br>Match | GT<br>Mismatch | A-only<br>(PASS) | B-only<br>(PASS) | A=PASS /<br>B=Filt | A=Filt /<br>B=PASS | Other<br>(Filt) | Total |"
     );
     let _ = writeln!(s, "|---|---:|---:|---:|---:|---:|---:|---:|---:|");
     let mut buckets = vec![[0u64; 7]; labels.len()];
@@ -482,9 +656,9 @@ fn write_metric_row(
         tp.b,
         fn_count,
         fp_count,
-        fmt_opt_rate(recall),
-        fmt_opt_rate(precision),
-        fmt_opt_rate(f1),
+        fmt_opt_pct(recall),
+        fmt_opt_pct(precision),
+        fmt_opt_pct(f1),
     );
 }
 
@@ -502,6 +676,14 @@ fn write_titv_row(s: &mut String, label: &str, c: &TiTvCounts) {
         None => "NA".to_string(),
     };
     let _ = writeln!(s, "| {} | {} | {} | {} |", label, c.ti, c.tv, ratio);
+}
+
+/// A rate in `[0, 1]` as a percent with one decimal (e.g. `72.7%`), or `NA`.
+fn fmt_opt_pct(v: Option<f64>) -> String {
+    match v {
+        Some(x) => format!("{:.1}%", 100.0 * x),
+        None => "NA".to_string(),
+    }
 }
 
 fn fmt_opt_rate(v: Option<f64>) -> String {
@@ -523,8 +705,8 @@ fn ensure_parent_dir(path: &Path) -> Result<()> {
 
 pub fn write_summary_md(path: &Path, content: &str) -> Result<()> {
     ensure_parent_dir(path)?;
-    let mut f = File::create(path)
-        .with_context(|| format!("Failed to create summary file {:?}", path))?;
+    let mut f =
+        File::create(path).with_context(|| format!("Failed to create summary file {:?}", path))?;
     f.write_all(content.as_bytes())
         .with_context(|| format!("Failed to write summary file {:?}", path))?;
     Ok(())
@@ -542,8 +724,8 @@ pub fn write_variants_tsv(
     include_filtered: bool,
 ) -> Result<()> {
     ensure_parent_dir(path)?;
-    let file = File::create(path)
-        .with_context(|| format!("Failed to create variants TSV {:?}", path))?;
+    let file =
+        File::create(path).with_context(|| format!("Failed to create variants TSV {:?}", path))?;
     let mut w = BufWriter::new(file);
 
     let mut header = vec![
@@ -631,4 +813,40 @@ pub fn write_variants_tsv(
 
     w.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod align_tests {
+    use super::align_markdown_tables;
+
+    #[test]
+    fn test_align_markdown_tables() {
+        let md = "# t\n\n| Type | TP | Recall |\n|---|---:|---:|\n| ALL | 12 | 0.5000 |\n| SNP | 3 | NA |\n\ntext | not a table\n";
+        let got = align_markdown_tables(md);
+        let want = "# t\n\n\
+| Type |  TP | Recall |\n\
+| ---- | --: | -----: |\n\
+| ALL  |  12 | 0.5000 |\n\
+| SNP  |   3 |     NA |\n\
+\n\
+text | not a table\n";
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn test_wrapped_headers_stack_bottom_aligned() {
+        let md = "| Type | GT<br>Mismatch<br>(PASS) | Total |\n|---|---:|---:|\n| ALL | 7 | 10 |\n";
+        let want = "\
+|      |       GT |       |\n\
+|      | Mismatch |       |\n\
+| Type |   (PASS) | Total |\n\
+| ---- | -------: | ----: |\n\
+| ALL  |        7 |    10 |\n";
+        assert_eq!(align_markdown_tables(md), want);
+        // For the markdown file, `<br>` is replaced first so the header stays one line.
+        assert!(
+            align_markdown_tables(&md.replace("<br>", " "))
+                .starts_with("| Type | GT Mismatch (PASS) | Total |")
+        );
+    }
 }

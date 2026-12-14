@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, bail};
-use rust_htslib::bcf::record::{GenotypeAllele, Numeric};
+use rust_htslib::bcf::record::{Genotype, GenotypeAllele, Numeric};
 use rust_htslib::bcf::{self, Read as BcfRead};
 
 use crate::vaf::VafSpec;
@@ -27,13 +27,23 @@ pub struct VcfMeta {
 #[derive(Debug, Clone, Default)]
 pub struct ReadStats {
     pub duplicates: usize,
+    /// Sample records skipped for lacking FORMAT/GT (only without `--missing-gt vaf`).
     pub missing_gt: usize,
+    /// Sample records without a genotype kept as `GenotypeClass::Missing` (`--missing-gt vaf`).
+    pub kept_missing_gt: usize,
 }
 
 /// Selected sample comparison mode across A and B.
 #[derive(Debug, Clone)]
 pub enum SampleMode {
     SiteOnly,
+    /// One VCF is site-only and the other has samples (only with `--missing-gt vaf`): exactly
+    /// one of `a_idx` / `b_idx` is `Some`, naming the compared sample `sample_name`.
+    Mixed {
+        a_idx: Option<usize>,
+        b_idx: Option<usize>,
+        sample_name: String,
+    },
     Samples {
         a_idx: usize,
         b_idx: usize,
@@ -55,6 +65,8 @@ pub struct VcfSource {
     pub stats: ReadStats,
     eof: bool,
     vaf_spec: VafSpec,
+    /// Keep sample records without a genotype as `GenotypeClass::Missing` (`--missing-gt vaf`).
+    keep_missing_gt: bool,
     /// Input path, for error messages.
     label: String,
 }
@@ -66,7 +78,13 @@ struct NormChild {
 }
 
 impl VcfSource {
-    pub fn open(path: &Path, normalize: bool, fasta: &Path, vaf_spec: VafSpec) -> Result<Self> {
+    pub fn open(
+        path: &Path,
+        normalize: bool,
+        fasta: &Path,
+        vaf_spec: VafSpec,
+        keep_missing_gt: bool,
+    ) -> Result<Self> {
         if !path.exists() {
             bail!("Input VCF/BCF file does not exist: {:?}", path);
         }
@@ -100,6 +118,7 @@ impl VcfSource {
             stats: ReadStats::default(),
             eof: false,
             vaf_spec,
+            keep_missing_gt,
             label: path.display().to_string(),
         })
     }
@@ -337,7 +356,7 @@ impl VcfSource {
             .iter()
             .enumerate()
             .filter(|(_, a)| !is_placeholder_alt(a));
-        let Some((first_alt_offset, &first_alt)) = real_alts.next() else {
+        let Some((first_alt_offset, _)) = real_alts.next() else {
             return Ok(None);
         };
         let first_alt_idx = first_alt_offset + 1;
@@ -363,56 +382,34 @@ impl VcfSource {
         // Parse sample GT / DP / GQ / VAF if in sample mode, selecting the single real ALT carried by
         // the sample (non-carrier sites such as `0/0` or `./.` at multiallelic records are skipped).
         // Records lacking FORMAT/GT (common in some SV/CNV callers) are skipped and counted.
-        let (alt_bytes, alt_idx, gt_class, dp, gq) = if let Some(sidx) = sample_idx {
-            let Ok(gts) = record.genotypes() else {
-                self.stats.missing_gt += 1;
-                return Ok(None);
+        // Sample GT selects the single real ALT the sample carries (non-carrier sites such as
+        // `0/0` or `./.` at multiallelic records are skipped). Without a genotype (no FORMAT/GT,
+        // common in some SV/CNV callers, or every allele missing such as `./.`), the record is
+        // skipped (no FORMAT/GT is counted), or with `keep_missing_gt` kept as
+        // `GenotypeClass::Missing` on its single real ALT.
+        let (alt_idx, gt_class, dp, gq) = if let Some(sidx) = sample_idx {
+            let gt = record.genotypes().ok().map(|g| g.get(sidx));
+            let called = match &gt {
+                Some(g) => classify_sample_gt(g, &alleles, &multiallelic_err)?,
+                None => None,
             };
-            let gt = gts.get(sidx);
-            let ploidy = gt.len();
-            let mut chosen_alt: Option<usize> = None;
-            let mut alt_count = 0usize;
-            let mut miss_count = 0usize;
-            for a in gt.iter() {
-                match *a {
-                    GenotypeAllele::Unphased(i) | GenotypeAllele::Phased(i) if i > 0 => {
-                        let idx = i as usize;
-                        let Some(alt) = alleles.get(idx) else {
-                            continue;
-                        };
-                        if is_placeholder_alt(alt) {
-                            continue;
-                        }
-                        if let Some(prev) = chosen_alt
-                            && prev != idx
-                        {
-                            return Err(multiallelic_err(Some(gt.to_string())));
-                        }
-                        chosen_alt = Some(idx);
-                        alt_count += 1;
+            let (alt_i, gt_class) = match called {
+                Some(c) => c,
+                None if self.keep_missing_gt && gt.as_ref().is_none_or(all_missing) => {
+                    if real_alts.next().is_some() {
+                        return Err(multiallelic_err(gt.map(|g| g.to_string())));
                     }
-                    GenotypeAllele::UnphasedMissing | GenotypeAllele::PhasedMissing => {
-                        miss_count += 1;
-                    }
-                    _ => {}
+                    self.stats.kept_missing_gt += 1;
+                    (first_alt_idx, GenotypeClass::Missing)
                 }
-            }
-            let Some(alt_i) = chosen_alt else {
-                // Sample does not carry any real ALT allele (0/0, ./., or placeholder only).
-                return Ok(None);
-            };
-            let gt_class = match (ploidy, alt_count, miss_count) {
-                (1, 1, _) => GenotypeClass::HaploidAlt,
-                (2, 2, _) => GenotypeClass::HomAlt,
-                (2, 1, 0) => GenotypeClass::Het,
-                (2, 1, 1) => GenotypeClass::HalfCall,
-                _ => GenotypeClass::Polyploid {
-                    alt_count: alt_count as u8,
-                    ploidy: ploidy as u8,
-                },
+                None => {
+                    if gt.is_none() {
+                        self.stats.missing_gt += 1;
+                    }
+                    return Ok(None);
+                }
             };
             (
-                alleles[alt_i],
                 alt_i,
                 gt_class,
                 extract_format_int(record, b"DP", sidx),
@@ -423,13 +420,13 @@ impl VcfSource {
                 return Err(multiallelic_err(None));
             }
             (
-                first_alt,
                 first_alt_idx,
                 GenotypeClass::SiteOnly,
                 extract_info_int(record, b"DP"),
                 None,
             )
         };
+        let alt_bytes = alleles[alt_idx];
         let vaf = self.vaf_spec.extract(record, sample_idx, alt_idx);
 
         // FILTER: empty (.) or PASS-only is treated as PASS.
@@ -614,7 +611,11 @@ impl ObservedContigs {
             );
         }
         if other_set.contains(&toggled) {
-            let (a_name, b_name) = if side_a { (chrom, toggled.as_str()) } else { (toggled.as_str(), chrom) };
+            let (a_name, b_name) = if side_a {
+                (chrom, toggled.as_str())
+            } else {
+                (toggled.as_str(), chrom)
+            };
             bail!(
                 "Contig naming mismatch between VCF records: A has '{a_name}' while B has '{b_name}'"
             );
@@ -651,7 +652,12 @@ fn find_sample(meta: &VcfMeta, label: &str, name: &str) -> Result<usize> {
     meta.samples
         .iter()
         .position(|s| s == name)
-        .with_context(|| format!("Sample '{name}' not found in {label} (samples: {:?})", meta.samples))
+        .with_context(|| {
+            format!(
+                "Sample '{name}' not found in {label} (samples: {:?})",
+                meta.samples
+            )
+        })
 }
 
 fn resolve_side_sample(
@@ -678,7 +684,26 @@ pub fn resolve_sample_mode(
     sample: Option<&str>,
     sample_a: Option<&str>,
     sample_b: Option<&str>,
+    allow_mixed: bool,
 ) -> Result<SampleMode> {
+    let (na, nb) = (a_meta.samples.len(), b_meta.samples.len());
+    if allow_mixed && (na == 0) != (nb == 0) {
+        let (idx, name) = if na == 0 {
+            resolve_side_sample(b_meta, "B", "--sample or --sample-b", sample.or(sample_b))?
+        } else {
+            resolve_side_sample(a_meta, "A", "--sample or --sample-a", sample.or(sample_a))?
+        };
+        let (a_idx, b_idx) = if na == 0 {
+            (None, Some(idx))
+        } else {
+            (Some(idx), None)
+        };
+        return Ok(SampleMode::Mixed {
+            a_idx,
+            b_idx,
+            sample_name: name,
+        });
+    }
     if let Some(name) = sample {
         return Ok(SampleMode::Samples {
             a_idx: find_sample(a_meta, "A", name)?,
@@ -691,7 +716,12 @@ pub fn resolve_sample_mode(
     if sample_a.is_some() || sample_b.is_some() {
         let (a_idx, a_name) = resolve_side_sample(a_meta, "A", "--sample-a", sample_a)?;
         let (b_idx, b_name) = resolve_side_sample(b_meta, "B", "--sample-b", sample_b)?;
-        return Ok(SampleMode::Samples { a_idx, b_idx, a_name, b_name });
+        return Ok(SampleMode::Samples {
+            a_idx,
+            b_idx,
+            a_name,
+            b_name,
+        });
     }
 
     match (a_meta.samples.len(), b_meta.samples.len()) {
@@ -712,7 +742,7 @@ pub fn resolve_sample_mode(
         }
         (0, _) | (_, 0) => {
             bail!(
-                "Sample count mismatch: A has {} sample(s) and B has {} sample(s). Both must have samples or both must be site-only.",
+                "Sample count mismatch: A has {} sample(s) and B has {} sample(s). Both must have samples or both must be site-only (or pass --missing-gt vaf to compare a site-only VCF by VAF).",
                 a_meta.samples.len(),
                 b_meta.samples.len()
             );
@@ -769,6 +799,69 @@ fn extract_info_int(record: &bcf::Record, tag: &[u8]) -> Option<i32> {
         return Some(v);
     }
     None
+}
+
+/// Classify one sample's GT against the record's alleles: the single real ALT it carries and its
+/// zygosity, or `None` when it carries no real ALT (`0/0`, `./.`, or placeholder ALTs only).
+/// Errors when the sample carries more than one distinct real ALT (e.g. `1/2`).
+fn classify_sample_gt(
+    gt: &Genotype,
+    alleles: &[&[u8]],
+    multiallelic_err: &dyn Fn(Option<String>) -> anyhow::Error,
+) -> Result<Option<(usize, GenotypeClass)>> {
+    let ploidy = gt.len();
+    let mut chosen_alt: Option<usize> = None;
+    let mut alt_count = 0usize;
+    let mut miss_count = 0usize;
+    for a in gt.iter() {
+        match *a {
+            GenotypeAllele::Unphased(i) | GenotypeAllele::Phased(i) if i > 0 => {
+                let idx = i as usize;
+                let Some(alt) = alleles.get(idx) else {
+                    continue;
+                };
+                if is_placeholder_alt(alt) {
+                    continue;
+                }
+                if let Some(prev) = chosen_alt
+                    && prev != idx
+                {
+                    return Err(multiallelic_err(Some(gt.to_string())));
+                }
+                chosen_alt = Some(idx);
+                alt_count += 1;
+            }
+            GenotypeAllele::UnphasedMissing | GenotypeAllele::PhasedMissing => {
+                miss_count += 1;
+            }
+            _ => {}
+        }
+    }
+    let Some(alt_i) = chosen_alt else {
+        return Ok(None);
+    };
+    let gt_class = match (ploidy, alt_count, miss_count) {
+        (1, 1, _) => GenotypeClass::HaploidAlt,
+        (2, 2, _) => GenotypeClass::HomAlt,
+        (2, 1, 0) => GenotypeClass::Het,
+        (2, 1, 1) => GenotypeClass::HalfCall,
+        _ => GenotypeClass::Polyploid {
+            alt_count: alt_count as u8,
+            ploidy: ploidy as u8,
+        },
+    };
+    Ok(Some((alt_i, gt_class)))
+}
+
+/// Whether every allele of `gt` is missing (`.`, `./.`, ...).
+fn all_missing(gt: &Genotype) -> bool {
+    !gt.is_empty()
+        && gt.iter().all(|a| {
+            matches!(
+                a,
+                GenotypeAllele::UnphasedMissing | GenotypeAllele::PhasedMissing
+            )
+        })
 }
 
 /// Spanning-deletion `*` and gVCF `<NON_REF>` / `<*>` ALTs, which are not real alleles here.

@@ -25,6 +25,38 @@ pub enum Commands {
     Vep(VepSubcommandArgs),
 }
 
+/// What to do with calls that lack a genotype; see `--missing-gt`.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MissingGt {
+    /// Skip no-GT records in sample VCFs (default; genotypes must match).
+    #[default]
+    Skip,
+    /// Keep no-GT records and compare VAFs wherever either side lacks a genotype.
+    Vaf,
+}
+
+/// VAF bin + bin-edge wiggle rules, shared by `snpindel --missing-gt vaf` and `report`.
+#[derive(Args, Debug, Clone)]
+pub struct VafBinArgs {
+    /// Comma-separated ascending VAF bin boundaries in (0, 1)
+    #[arg(long = "vaf-bins", default_value = "0.05,0.1,0.2")]
+    pub vaf_bins: String,
+
+    /// Proportional bin-edge wiggle factor (w = min(wiggle_max, wiggle_frac * edge))
+    #[arg(long = "vaf-wiggle-frac", default_value_t = crate::vaf::DEFAULT_WIGGLE_FRAC)]
+    pub vaf_wiggle_frac: f64,
+
+    /// Maximum bin-edge wiggle cap (w = min(wiggle_max, wiggle_frac * edge))
+    #[arg(long = "vaf-wiggle-max", default_value_t = crate::vaf::DEFAULT_WIGGLE_MAX)]
+    pub vaf_wiggle_max: f64,
+}
+
+impl VafBinArgs {
+    pub fn to_bins(&self) -> anyhow::Result<crate::vaf::VafBins> {
+        crate::vaf::VafBins::parse_edges(&self.vaf_bins, self.vaf_wiggle_frac, self.vaf_wiggle_max)
+    }
+}
+
 #[derive(Args, Debug, Clone)]
 pub struct SnpIndelArgs {
     /// Output file prefix (writes <prefix>.summary.md and <prefix>.variants.tsv)
@@ -77,6 +109,18 @@ pub struct SnpIndelArgs {
     #[arg(long = "vaf-b", conflicts_with = "vaf")]
     pub vaf_b: Option<String>,
 
+    /// How to handle calls without a genotype (no FORMAT/GT, an all-missing GT such as `./.`, or a
+    /// site-only VCF). `skip`: drop no-GT records from sample VCFs (site-only VCFs compare as
+    /// before). `vaf`: keep them, and wherever either side lacks a genotype compare VAFs with the
+    /// same bin + wiggle rules as `vcfcmp report` (--vaf-bins, --vaf-wiggle-*): agreeing (or
+    /// missing) VAFs count as a match, disagreeing VAFs as `gt_mismatch`. Also allows comparing a
+    /// site-only VCF against a sample VCF. Useful for somatic callers.
+    #[arg(long = "missing-gt", value_enum, default_value_t = MissingGt::Skip)]
+    pub missing_gt: MissingGt,
+
+    #[command(flatten)]
+    pub vaf_bins: VafBinArgs,
+
     /// Also include filtered-only and both-filtered variants in <prefix>.variants.tsv
     /// (they are always counted in the summary contingency table)
     #[arg(long)]
@@ -115,17 +159,8 @@ pub struct ReportArgs {
     #[arg(long, default_value = "vcfcmp Variant Benchmark Report")]
     pub title: String,
 
-    /// Comma-separated ascending VAF bin boundaries in (0, 1)
-    #[arg(long = "vaf-bins", default_value = "0.05,0.1,0.2")]
-    pub vaf_bins: String,
-
-    /// Proportional bin-edge wiggle factor (w = min(wiggle_max, wiggle_frac * edge))
-    #[arg(long = "vaf-wiggle-frac", default_value_t = crate::aggregate::DEFAULT_WIGGLE_FRAC)]
-    pub vaf_wiggle_frac: f64,
-
-    /// Maximum bin-edge wiggle cap (w = min(wiggle_max, wiggle_frac * edge))
-    #[arg(long = "vaf-wiggle-max", default_value_t = crate::aggregate::DEFAULT_WIGGLE_MAX)]
-    pub vaf_wiggle_max: f64,
+    #[command(flatten)]
+    pub vaf_bins: VafBinArgs,
 
     /// Region set(s) for In vs. Out stratification (repeatable). Accepts:
     ///   - `[NAME=]PATH.bed[.gz]` or `[NAME=]chrom:start-end[,...]` (single region set)

@@ -9,27 +9,29 @@ mod reference;
 mod region;
 mod report;
 mod vaf;
-mod vep;
 mod variant;
+mod vep;
 
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
 
-use crate::aggregate::{VafBins, aggregate_tsv_files, resolve_inputs};
-use crate::cli::{Cli, Commands, ReportArgs, SnpIndelArgs};
+use crate::aggregate::{aggregate_tsv_files, resolve_inputs};
+use crate::cli::{Cli, Commands, MissingGt, ReportArgs, SnpIndelArgs};
 use crate::compare::{CompareOptions, ComparisonResult, compare_contig, finalize_haplotype_report};
 use crate::html_report::{
     format_stdout_summary, write_aggregate_html, write_aggregate_tsv, write_vaf_mismatches_tsv,
 };
 use crate::reader::{
-    ObservedContigs, SampleMode, VcfSource, resolve_sample_mode, contig_length_mismatches,
+    ObservedContigs, SampleMode, VcfSource, contig_length_mismatches, resolve_sample_mode,
     validate_contigs,
 };
 use crate::reference::Reference;
 use crate::region::{RegionIndex, RegionSet};
-use crate::report::{ReportMetadata, format_summary_md, write_summary_md, write_variants_tsv};
+use crate::report::{
+    ReportMetadata, align_markdown_tables, format_summary_md, write_summary_md, write_variants_tsv,
+};
 use crate::vaf::VafSpec;
 use crate::vep::{VepConfig, annotate_discordant, run_embedded_vep_cli};
 
@@ -43,7 +45,7 @@ fn main() -> Result<()> {
 }
 
 fn run_report(args: ReportArgs) -> Result<()> {
-    let vaf_bins = VafBins::parse_edges(&args.vaf_bins, args.vaf_wiggle_frac, args.vaf_wiggle_max)?;
+    let vaf_bins = args.vaf_bins.to_bins()?;
     let inputs = resolve_inputs(&args.inputs)?;
     let regions = RegionIndex::from_specs(&args.regions, args.max_region_labels as usize)?;
 
@@ -59,7 +61,10 @@ fn run_report(args: ReportArgs) -> Result<()> {
     write_vaf_mismatches_tsv(&mm_path, &report)?;
     write_aggregate_html(&html_path, &report)?;
 
-    print!("{}", format_stdout_summary(&report, &html_path, &tsv_path, &mm_path));
+    print!(
+        "{}",
+        format_stdout_summary(&report, &html_path, &tsv_path, &mm_path)
+    );
     Ok(())
 }
 
@@ -92,13 +97,31 @@ fn run_snpindel(args: SnpIndelArgs) -> Result<()> {
         None => VafSpec::Auto,
     };
 
+    // Parse VAF bins up front; only used to compare calls lacking a genotype.
+    let missing_gt_vaf = match args.missing_gt {
+        MissingGt::Skip => None,
+        MissingGt::Vaf => Some(args.vaf_bins.to_bins()?),
+    };
+
     // Open and index the reference FASTA up front (guarantees the .fai exists before the
     // optional parallel `bcftools norm` runs).
     let reference = Reference::open(&args.fasta)?;
 
     // Open both VCF/VCF.GZ/BCF sources (with optional bcftools norm pipe).
-    let mut a_src = VcfSource::open(&args.a_vcf, args.normalize, &args.fasta, vaf_a.clone())?;
-    let mut b_src = VcfSource::open(&args.b_vcf, args.normalize, &args.fasta, vaf_b.clone())?;
+    let mut a_src = VcfSource::open(
+        &args.a_vcf,
+        args.normalize,
+        &args.fasta,
+        vaf_a.clone(),
+        missing_gt_vaf.is_some(),
+    )?;
+    let mut b_src = VcfSource::open(
+        &args.b_vcf,
+        args.normalize,
+        &args.fasta,
+        vaf_b.clone(),
+        missing_gt_vaf.is_some(),
+    )?;
 
     let region_contigs: Option<Vec<String>> = regions
         .as_ref()
@@ -112,10 +135,12 @@ fn run_snpindel(args: SnpIndelArgs) -> Result<()> {
         args.sample.as_deref(),
         args.sample_a.as_deref(),
         args.sample_b.as_deref(),
+        missing_gt_vaf.is_some(),
     )?;
     let (a_sidx, b_sidx) = match &sample_mode {
         SampleMode::SiteOnly => (None, None),
         SampleMode::Samples { a_idx, b_idx, .. } => (Some(*a_idx), Some(*b_idx)),
+        SampleMode::Mixed { a_idx, b_idx, .. } => (*a_idx, *b_idx),
     };
 
     for (label, meta) in [("A", &a_src.meta), ("B", &b_src.meta)] {
@@ -136,6 +161,7 @@ fn run_snpindel(args: SnpIndelArgs) -> Result<()> {
         overlap_slop: args.overlap_slop,
         homopolymer_min_len: args.homopolymer_min_len,
         include_filtered: args.include_filtered,
+        missing_gt_vaf: missing_gt_vaf.as_ref(),
     };
 
     // Stream and compare contig-by-contig so peak RAM is bounded to one contig at a time
@@ -165,18 +191,39 @@ fn run_snpindel(args: SnpIndelArgs) -> Result<()> {
                 None => b_done = true,
             }
         }
-        compare_contig(&chrom, a_map, b_map.unwrap_or_default(), &reference, &opts, &mut result)?;
+        compare_contig(
+            &chrom,
+            a_map,
+            b_map.unwrap_or_default(),
+            &reference,
+            &opts,
+            &mut result,
+        )?;
     }
 
     // Contigs present only in B: the stash, then whatever B has not read yet.
     for (b_chrom, b_map) in b_stash {
-        compare_contig(&b_chrom, Default::default(), b_map, &reference, &opts, &mut result)?;
+        compare_contig(
+            &b_chrom,
+            Default::default(),
+            b_map,
+            &reference,
+            &opts,
+            &mut result,
+        )?;
     }
     while !b_done {
         match b_src.next_contig(b_sidx)? {
             Some((b_chrom, b_map)) => {
                 observed.observe(false, &b_chrom, &a_meta, &b_meta)?;
-                compare_contig(&b_chrom, Default::default(), b_map, &reference, &opts, &mut result)?;
+                compare_contig(
+                    &b_chrom,
+                    Default::default(),
+                    b_map,
+                    &reference,
+                    &opts,
+                    &mut result,
+                )?;
             }
             None => b_done = true,
         }
@@ -205,10 +252,13 @@ fn run_snpindel(args: SnpIndelArgs) -> Result<()> {
         vaf_b: &vaf_b,
         a_stats: &a_src.stats,
         b_stats: &b_src.stats,
+        missing_gt_vaf: missing_gt_vaf.as_ref(),
     };
 
     let summary_md = format_summary_md(&result, &meta);
-    print!("{summary_md}");
+    print!("{}", align_markdown_tables(&summary_md));
+    // Stacked headers are for the terminal; the markdown file keeps one header line per table.
+    let summary_md = align_markdown_tables(&summary_md.replace("<br>", " "));
 
     let summary_path = PathBuf::from(format!("{}.summary.md", args.prefix));
     let variants_path = PathBuf::from(format!("{}.variants.tsv", args.prefix));

@@ -35,6 +35,30 @@ fn write_fasta_with_patches(path: &Path, contigs: &[ContigSpec<'_>]) {
     write_file(path, &out);
 }
 
+/// Collapse runs of spaces so fixed-width markdown table rows compare like `| a | b |`.
+fn squash_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = false;
+    for ch in s.chars() {
+        if ch == ' ' {
+            if !prev_space {
+                out.push(ch);
+            }
+            prev_space = true;
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out
+}
+
+/// Stdout predicate: contains the markdown table row `row`, ignoring column padding.
+fn table_row(row: &str) -> impl Predicate<[u8]> {
+    let row = row.to_string();
+    predicate::function(move |out: &[u8]| squash_ws(&String::from_utf8_lossy(out)).contains(&row))
+}
+
 fn parse_tsv(path: &Path) -> (Vec<String>, Vec<HashMap<String, String>>) {
     let text = fs::read_to_string(path).expect("read tsv");
     let mut lines = text.lines();
@@ -152,13 +176,13 @@ chr1\t80\t.\tAT\tA\t50\tPASS\t.\tGT:DP:GQ\t0/1:39:99
         ])
         .assert()
         .success()
-        .stdout(predicate::str::contains("| ALL | 3 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 |"))
-        .stdout(predicate::str::contains("| SNP | 1 | 1 | 0 | 1 | 1 | 1 | 1 | 0 | 0 |"))
-        .stdout(predicate::str::contains("| INDEL | 2 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0 |"));
+        .stdout(table_row("| ALL | 3 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 |"))
+        .stdout(table_row("| SNP | 1 | 1 | 0 | 1 | 1 | 1 | 1 | 0 | 0 |"))
+        .stdout(table_row("| INDEL | 2 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0 |"));
 
     let summary_md = fs::read_to_string(dir.path().join("out.summary.md")).unwrap();
     assert!(summary_md.contains("GT Mismatch (PASS)"));
-    assert!(summary_md.contains("| ALL | 3 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 |"));
+    assert!(squash_ws(&summary_md).contains("| ALL | 3 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 |"));
 
     let (header, rows) = parse_tsv(&dir.path().join("out.variants.tsv"));
     assert!(header.contains(&"a_vaf".to_string()));
@@ -170,7 +194,9 @@ chr1\t80\t.\tAT\tA\t50\tPASS\t.\tGT:DP:GQ\t0/1:39:99
     // 3 shared_pass (pos 10, 80 ATG>A, 80 AT>A) + 5 discordant rows (pos 20, 30, 40, 60, 61)
     assert_eq!(rows.len(), 8);
     assert_eq!(
-        rows.iter().filter(|r| r["category"] == "shared_pass").count(),
+        rows.iter()
+            .filter(|r| r["category"] == "shared_pass")
+            .count(),
         3
     );
 
@@ -204,7 +230,10 @@ fn test_bcf_vcfgz_and_normalize_with_fasta() {
     // Position 11..20: AAAAAAAAAA
     // Position 21..40: GGGGGGGGGGGGGGGGGGGG
     let fa_path = dir.path().join("ref.fa");
-    write_file(&fa_path, ">chr1\nCCCCCCCCCCAAAAAAAAAAGGGGGGGGGGGGGGGGGGGG\n");
+    write_file(
+        &fa_path,
+        ">chr1\nCCCCCCCCCCAAAAAAAAAAGGGGGGGGGGGGGGGGGGGG\n",
+    );
 
     let a_plain = dir.path().join("a.vcf");
     let b_plain = dir.path().join("b.vcf");
@@ -237,14 +266,26 @@ chr1\t19\t.\tAA\tA\t50\tPASS\t.\tGT\t0/1
     let b_bcf = dir.path().join("b.bcf");
     assert!(
         StdCommand::new("bcftools")
-            .args(["view", "-Oz", "-o", a_gz.to_str().unwrap(), a_plain.to_str().unwrap()])
+            .args([
+                "view",
+                "-Oz",
+                "-o",
+                a_gz.to_str().unwrap(),
+                a_plain.to_str().unwrap()
+            ])
             .status()
             .unwrap()
             .success()
     );
     assert!(
         StdCommand::new("bcftools")
-            .args(["view", "-Ob", "-o", b_bcf.to_str().unwrap(), b_plain.to_str().unwrap()])
+            .args([
+                "view",
+                "-Ob",
+                "-o",
+                b_bcf.to_str().unwrap(),
+                b_plain.to_str().unwrap()
+            ])
             .status()
             .unwrap()
             .success()
@@ -266,7 +307,7 @@ chr1\t19\t.\tAA\tA\t50\tPASS\t.\tGT\t0/1
         ])
         .assert()
         .success()
-        .stdout(predicate::str::contains("| INDEL | 1 | 0 | 0 | 0 |"));
+        .stdout(table_row("| INDEL | 1 | 0 | 0 | 0 |"));
 
     let (_, raw_rows) = parse_tsv(&dir.path().join("raw.variants.tsv"));
     assert_eq!(raw_rows.len(), 2);
@@ -291,7 +332,7 @@ chr1\t19\t.\tAA\tA\t50\tPASS\t.\tGT\t0/1
         ])
         .assert()
         .success()
-        .stdout(predicate::str::contains("| INDEL | 1 | 0 | 0 | 0 |"));
+        .stdout(table_row("| INDEL | 1 | 0 | 0 | 0 |"));
 
     let (_, rows) = parse_tsv(&dir.path().join("norm.variants.tsv"));
     assert_eq!(rows.len(), 1);
@@ -503,7 +544,7 @@ chr1\t10\t.\tA\tG\t50\tPASS\t.
         .assert()
         .success()
         .stdout(predicate::str::contains("site-only"))
-        .stdout(predicate::str::contains("| SNP | 1 | 0 | 0 | 0 |"));
+        .stdout(table_row("| SNP | 1 | 0 | 0 | 0 |"));
 }
 
 #[test]
@@ -559,7 +600,7 @@ chr1\t20\t.\tC\tT\t50\tPASS\t.\tGT\t0/1\t0/1
         .success()
         .stdout(predicate::str::contains("A=`S_A1`, B=`S_B2`"))
         // pos 10: 0/1 vs 0/1 (SharedPass), pos 20: 1/1 vs 0/1 (GtMismatch)
-        .stdout(predicate::str::contains("| SNP | 1 | 1 | 0 | 0 |"));
+        .stdout(table_row("| SNP | 1 | 1 | 0 | 0 |"));
 
     assert!(dir.path().join("nested/run1/cmp.summary.md").is_file());
     let (_, rows) = parse_tsv(&dir.path().join("nested/run1/cmp.variants.tsv"));
@@ -639,23 +680,34 @@ fn test_real_vep_rs_embedded_end_to_end() {
         .assert()
         .success()
         .stdout(predicate::str::contains("## Variants in TSV by VEP IMPACT"))
-        .stdout(predicate::str::contains("## Variants in TSV by Homopolymer Distance"))
-        .stdout(predicate::str::contains("| ALL | 1 | 1 | 1 | 0 |"));
+        .stdout(predicate::str::contains(
+            "## Variants in TSV by Homopolymer Distance",
+        ))
+        .stdout(table_row("| ALL | 1 | 1 | 1 | 0 |"));
 
     let (_, rows) = parse_tsv(&dir.path().join("real_vep/out.variants.tsv"));
     // 1 shared_pass (not VEP-annotated) + 2 discordant rows (annotated with real VEP)
     assert_eq!(rows.len(), 3);
     for r in &rows {
         if r["category"] == "shared_pass" {
-            assert_eq!(r["vep_impact"], ".", "shared_pass should skip VEP annotation");
+            assert_eq!(
+                r["vep_impact"], ".",
+                "shared_pass should skip VEP annotation"
+            );
             assert_eq!(
                 r["dist_to_homopolymer"], ".",
                 "shared_pass should skip homopolymer scan"
             );
         } else {
             assert_ne!(r["vep_impact"], ".", "expected real VEP impact for {r:?}");
-            assert_ne!(r["vep_consequence"], ".", "expected real VEP consequence for {r:?}");
-            assert_ne!(r["vep_symbol"], ".", "expected real VEP gene symbol for {r:?}");
+            assert_ne!(
+                r["vep_consequence"], ".",
+                "expected real VEP consequence for {r:?}"
+            );
+            assert_ne!(
+                r["vep_symbol"], ".",
+                "expected real VEP gene symbol for {r:?}"
+            );
             assert!(
                 r["dist_to_homopolymer"].parse::<u64>().is_ok(),
                 "expected numeric dist_to_homopolymer on real GRCh37 chr21 for {r:?}"
@@ -761,16 +813,25 @@ chr1\t181\t.\tA\tG\t50\tPASS\t.\tGT\t1/1
         .assert()
         .success()
         .stdout(predicate::str::contains("Haplotype reconciliation:"))
-        .stdout(predicate::str::contains("| ALL | 5/4 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 |"))
-        .stdout(predicate::str::contains("| SNP | 4/1 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 |"))
-        .stdout(predicate::str::contains("| INDEL | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |"))
-        .stdout(predicate::str::contains("| MNV | 0/2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |"));
+        .stdout(table_row("| ALL | 5/4 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 |"))
+        .stdout(table_row("| SNP | 4/1 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 |"))
+        .stdout(table_row("| INDEL | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |"))
+        .stdout(table_row("| MNV | 0/2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |"));
 
     // Verify `.variants.tsv` includes the `hap_match` rows along with the remaining discordant rows!
     let (_, rows) = parse_tsv(&dir.path().join("hap_out.variants.tsv"));
-    let hap_rows: Vec<_> = rows.iter().filter(|r| r["category"] == "hap_match").collect();
-    let a_only_rows: Vec<_> = rows.iter().filter(|r| r["category"] == "a_only_pass").collect();
-    let gt_rows: Vec<_> = rows.iter().filter(|r| r["category"] == "gt_mismatch").collect();
+    let hap_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| r["category"] == "hap_match")
+        .collect();
+    let a_only_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| r["category"] == "a_only_pass")
+        .collect();
+    let gt_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| r["category"] == "gt_mismatch")
+        .collect();
 
     // Cluster 1: 3 A + 2 B = 5 rows; Cluster 2: 1 shared (101:A>G) + 1 A (102:C>T) + 1 B (101:AC>GT) = 3 rows -> 8 hap_match rows
     assert_eq!(hap_rows.len(), 8);
@@ -835,26 +896,22 @@ chr1\t15\t.\tG\tC\t50\tPASS\t.\tGT\t0/1
         .assert()
         .success()
         // Genotype-level metrics: | Type | TP (A) | TP (B) | FN | FP | Recall | Precision | F1 |
-        .stdout(predicate::str::contains(
-            "| ALL | 1 | 2 | 0 | 1 | 1.0000 | 0.6667 | 0.8000 |",
+        .stdout(table_row(
+            "| ALL | 1 | 2 | 0 | 1 | 100.0% | 66.7% | 80.0% |",
         ))
-        .stdout(predicate::str::contains(
-            "| SNP | 0 | 2 | 0 | 1 | NA | 0.6667 | NA |",
-        ))
-        .stdout(predicate::str::contains(
-            "| MNV | 1 | 0 | 0 | 0 | 1.0000 | NA | NA |",
-        ))
+        .stdout(table_row("| SNP | 0 | 2 | 0 | 1 | NA | 66.7% | NA |"))
+        .stdout(table_row("| MNV | 1 | 0 | 0 | 0 | 100.0% | NA | NA |"))
         // Category breakdown (A/B pairs where N-to-M haplotype matches differ), ending in Jaccard.
-        .stdout(predicate::str::contains(
+        .stdout(table_row(
             "| ALL | 1/2 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0.6000 |",
         ))
-        .stdout(predicate::str::contains(
+        .stdout(table_row(
             "| SNP | 0/2 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0.5000 |",
         ))
-        .stdout(predicate::str::contains(
+        .stdout(table_row(
             "| MNV | 1/0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1.0000 |",
         ))
-        .stdout(predicate::str::contains("| **Col Total** | 3 | 0 | 0 |"));
+        .stdout(table_row("| **Col Total** | 3 | 0 | 0 |"));
 
     // 2) Missing contig in FASTA (VCF on chr1, FASTA only has chrX) must not crash/UB!
     let fa_chrx = dir.path().join("chrx.fa");
@@ -874,7 +931,9 @@ chr1\t15\t.\tG\tC\t50\tPASS\t.\tGT\t0/1
         .assert()
         .success()
         .stderr(predicate::str::contains("contig 'chr1' not found in FASTA"))
-        .stdout(predicate::str::contains("1 contig(s) absent from FASTA (chr1)"));
+        .stdout(predicate::str::contains(
+            "1 contig(s) absent from FASTA (chr1)",
+        ));
 
     // 3) REF/FASTA mismatch surfaces a clear warning and summary count (not silent!)
     let fa_wrong = dir.path().join("wrong_ref.fa");
@@ -896,8 +955,12 @@ chr1\t15\t.\tG\tC\t50\tPASS\t.\tGT\t0/1
         .stderr(predicate::str::contains(
             "4 VCF record(s) (A=1, B=3) had a REF allele that did not match the FASTA",
         ))
-        .stdout(predicate::str::contains("REF/FASTA mismatches:** A=1, B=3 record(s)"))
-        .stdout(predicate::str::contains("(1 cluster(s) with REF/FASTA mismatch)"));
+        .stdout(predicate::str::contains(
+            "REF/FASTA mismatches:** A=1, B=3 record(s)",
+        ))
+        .stdout(predicate::str::contains(
+            "(1 cluster(s) with REF/FASTA mismatch)",
+        ));
 }
 
 #[test]
@@ -962,10 +1025,14 @@ chr3\t75\t.\tT\tC\t50\tPASS\t.\tGT:DP\t0/1:20
         ])
         .assert()
         .success()
-        .stderr(predicate::str::contains("skipped records without FORMAT/GT (A=1, B=0)"))
-        .stdout(predicate::str::contains("Skipped records without FORMAT/GT:** A=1, B=0"))
+        .stderr(predicate::str::contains(
+            "skipped records without FORMAT/GT (A=1, B=0)",
+        ))
+        .stdout(predicate::str::contains(
+            "Skipped records without FORMAT/GT:** A=1, B=0",
+        ))
         // chr1:10 and chr2:50 match (TP=2), chr3:75 is B-only (1)
-        .stdout(predicate::str::contains("| ALL | 2 | 0 | 0 | 1 |"));
+        .stdout(table_row("| ALL | 2 | 0 | 0 | 1 |"));
 
     // 2) Fail-fast VEP cache check runs BEFORE opening nonexistent input VCFs
     let missing_cache = dir.path().join("no_such_cache");
@@ -988,7 +1055,9 @@ chr3\t75\t.\tT\tC\t50\tPASS\t.\tGT:DP\t0/1:20
         ])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("VEP JSON transcript cache not found"));
+        .stderr(predicate::str::contains(
+            "VEP JSON transcript cache not found",
+        ));
 
     // 3) Mid-stream bcftools norm failure (past initial pipe buffer) surfaces bcftools stderr (REF mismatch)
     let fa = dir.path().join("ref.fa");
@@ -1024,7 +1093,9 @@ chr3\t75\t.\tT\tC\t50\tPASS\t.\tGT:DP\t0/1:20
         ])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("Reference allele mismatch at chr1:5001"));
+        .stderr(predicate::str::contains(
+            "Reference allele mismatch at chr1:5001",
+        ));
 }
 
 #[test]
@@ -1084,23 +1155,17 @@ chr1\t102\t.\tCG\tTA\t50\tLowQual\t.\tGT\t0/1\n"
         .assert()
         .success()
         // Genotype level: nothing matches (zygosity differs / B filtered).
-        .stdout(predicate::str::contains(
-            "| ALL | 0 | 0 | 4 | 1 | 0.0000 | 0.0000 | 0.0000 |",
-        ))
+        .stdout(table_row("| ALL | 0 | 0 | 4 | 1 | 0.0% | 0.0% | 0.0% |"))
         // Allele level: cluster 1 matches (2 A variants, 1 B variant); cluster 2 is still a FN.
-        .stdout(predicate::str::contains(
-            "| ALL | 2 | 1 | 2 | 0 | 0.5000 | 1.0000 | 0.6667 |",
+        .stdout(table_row(
+            "| ALL | 2 | 1 | 2 | 0 | 50.0% | 100.0% | 66.7% |",
         ))
         // Breakdown: GT mismatch 2/1 and A=PASS/B=Filt 2/1 (A's / B's variant counts).
-        .stdout(predicate::str::contains(
+        .stdout(table_row(
             "| ALL | 0 | 2/1 | 0 | 0 | 2/1 | 0 | 0 | 0 | 0 | 0.0000 |",
         ))
-        .stdout(predicate::str::contains(
-            "| SNP | 0 | 2/0 | 0 | 0 | 2/0 | 0 | 0 | 0 | 0 |",
-        ))
-        .stdout(predicate::str::contains(
-            "| MNV | 0 | 0/1 | 0 | 0 | 0/1 | 0 | 0 | 0 | 0 |",
-        ));
+        .stdout(table_row("| SNP | 0 | 2/0 | 0 | 0 | 2/0 | 0 | 0 | 0 | 0 |"))
+        .stdout(table_row("| MNV | 0 | 0/1 | 0 | 0 | 0/1 | 0 | 0 | 0 | 0 |"));
 
     let (_, rows) = parse_tsv(&dir.path().join("allele.variants.tsv"));
     let count = |cat: &str| rows.iter().filter(|r| r["category"] == cat).count();
@@ -1184,10 +1249,10 @@ chr1\t70\t.\tC\tG\t50\tPASS\t.\tGT\t0/1
         .stdout(predicate::str::contains(
             "## Variants in TSV by Homopolymer Distance (min length 5 bp)",
         ))
-        .stdout(predicate::str::contains("| 0 bp | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 2 |"))
-        .stdout(predicate::str::contains("| 1-5 bp | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 1 |"))
-        .stdout(predicate::str::contains("| 6-20 bp | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 1 |"))
-        .stdout(predicate::str::contains("| >20 bp | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 2 |"));
+        .stdout(table_row("| 0 bp | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 2 |"))
+        .stdout(table_row("| 1-5 bp | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 1 |"))
+        .stdout(table_row("| 6-20 bp | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 1 |"))
+        .stdout(table_row("| >20 bp | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 2 |"));
 
     let (_, rows5) = parse_tsv(&dir.path().join("hp5.variants.tsv"));
     let by_pos5 = |p: &str| rows5.iter().find(|r| r["pos"] == p).expect("row");
@@ -1220,7 +1285,7 @@ chr1\t70\t.\tC\tG\t50\tPASS\t.\tGT\t0/1
         .stdout(predicate::str::contains(
             "## Variants in TSV by Homopolymer Distance (min length 4 bp)",
         ))
-        .stdout(predicate::str::contains("| 0 bp | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 3 |"));
+        .stdout(table_row("| 0 bp | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 3 |"));
 
     let (_, rows4) = parse_tsv(&dir.path().join("hp4.variants.tsv"));
     let by_pos4 = |p: &str| rows4.iter().find(|r| r["pos"] == p).expect("row");
@@ -1357,14 +1422,12 @@ chr1\t902\t.\tCG\tTA\t50\tPASS\t.\tGT:GQ\t0/1:99
             "Deduplicated alternate representations:** A=4, B=10",
         ))
         // Genotype-level
-        .stdout(predicate::str::contains(
-            "| ALL | 8 | 8 | 3 | 3 | 0.7273 | 0.7273 | 0.7273 |",
-        ))
+        .stdout(table_row("| ALL | 8 | 8 | 3 | 3 | 72.7% | 72.7% | 72.7% |"))
         // Allele-level
-        .stdout(predicate::str::contains(
-            "| ALL | 11 | 11 | 0 | 0 | 1.0000 | 1.0000 | 1.0000 |",
+        .stdout(table_row(
+            "| ALL | 11 | 11 | 0 | 0 | 100.0% | 100.0% | 100.0% |",
         ))
-        .stdout(predicate::str::contains(
+        .stdout(table_row(
             "| ALL | 8 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0.7273 |",
         ));
 
@@ -1377,7 +1440,9 @@ chr1\t902\t.\tCG\tTA\t50\tPASS\t.\tGT:GQ\t0/1:99
         .map(|r| (r["pos"].as_str(), r["category"].as_str()))
         .collect();
     assert_eq!(
-        rows.iter().filter(|r| r["category"] == "shared_pass").count(),
+        rows.iter()
+            .filter(|r| r["category"] == "shared_pass")
+            .count(),
         6
     );
     assert_eq!(
@@ -1409,9 +1474,7 @@ fn test_duplicate_representation_edge_cases_and_negative_controls() {
     // 301..320:  hp (pos 310..320)   -> dipcall trans-het HomAlt: A=310:CA>C 1/1, B=310:CA>C 0/1 + 319:AA>A 0/1 (must match!)
     // 401..420:  hp (pos 410..420)   -> unmatched shifted dup in B only (A empty): must count as 1 FP (not 2)
     // 501..520:  acgt20 (pos 502..3) -> unmatched MNV + SNPs in B only (A empty): must deduplicate MNV -> 2 SNPs
-    let seq = format!(
-        "{hp}{spacer}{hp}{spacer}{acgt20}{spacer}{hp}{spacer}{hp}{spacer}{acgt20}"
-    );
+    let seq = format!("{hp}{spacer}{hp}{spacer}{acgt20}{spacer}{hp}{spacer}{hp}{spacer}{acgt20}");
     write_file(&fa, &format!(">chr1\n{seq}\n"));
 
     let header = "\
@@ -1488,13 +1551,11 @@ chr1\t503\t.\tG\tA\t50\tPASS\t.\tGT:GQ\t0/1:90
             "Deduplicated alternate representations:** A=0, B=5",
         ))
         // Genotype-level: TP(A)=TP(B)=3, FN=1, FP=6
-        .stdout(predicate::str::contains("| ALL | 3 | 3 | 1 | 6 |"))
+        .stdout(table_row("| ALL | 3 | 3 | 1 | 6 |"))
         // Allele-level: TP(A)=TP(B)=4, FN=0, FP=5
-        .stdout(predicate::str::contains("| ALL | 4 | 4 | 0 | 5 |"))
+        .stdout(table_row("| ALL | 4 | 4 | 0 | 5 |"))
         // Breakdown: GT= 3, GT Mismatch 1, A-only 0, B-only 5
-        .stdout(predicate::str::contains(
-            "| ALL | 3 | 1 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |",
-        ));
+        .stdout(table_row("| ALL | 3 | 1 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |"));
 
     let (_, rows) = parse_tsv(&dir.path().join("edge_cases.variants.tsv"));
     let b_only: Vec<(&str, &str, &str)> = rows
@@ -1528,7 +1589,10 @@ fn test_haploid_vs_het_representations_and_bed_path_with_colon() {
 ";
     let a_vcf = dir.path().join("a.vcf");
     let b_vcf = dir.path().join("b.vcf");
-    write_file(&a_vcf, &format!("{header}chr1\t2\t.\tCG\tTA\t50\tPASS\t.\tGT\t1\n"));
+    write_file(
+        &a_vcf,
+        &format!("{header}chr1\t2\t.\tCG\tTA\t50\tPASS\t.\tGT\t1\n"),
+    );
     write_file(
         &b_vcf,
         &format!(
@@ -1556,8 +1620,8 @@ fn test_haploid_vs_het_representations_and_bed_path_with_colon() {
         .assert()
         .success()
         // Genotype-level: no TP; allele-level: A's MNV matches B's two SNPs.
-        .stdout(predicate::str::contains("| ALL | 0 | 0 | 1 | 2 |"))
-        .stdout(predicate::str::contains("| ALL | 1 | 2 | 0 | 0 |"));
+        .stdout(table_row("| ALL | 0 | 0 | 1 | 2 |"))
+        .stdout(table_row("| ALL | 1 | 2 | 0 | 0 |"));
 
     let (_, rows) = parse_tsv(&dir.path().join("haploid.variants.tsv"));
     assert_eq!(rows.len(), 3);
@@ -1569,7 +1633,10 @@ fn test_equivalent_indel_merge_respects_region_boundary() {
     let dir = tempdir().unwrap();
     let fa = dir.path().join("ref.fa");
     // 1-based: 1..10 C's, 11..20 A's, then a spacer. --region chr1:1-12 cuts the A run.
-    write_file(&fa, &format!(">chr1\nCCCCCCCCCCAAAAAAAAAA{}\n", "ACGT".repeat(20)));
+    write_file(
+        &fa,
+        &format!(">chr1\nCCCCCCCCCCAAAAAAAAAA{}\n", "ACGT".repeat(20)),
+    );
     let header = "\
 ##fileformat=VCFv4.2
 ##contig=<ID=chr1,length=100>
@@ -1614,7 +1681,9 @@ fn test_equivalent_indel_merge_respects_region_boundary() {
         .stdout(predicate::str::contains("Deduplicated alternate representations").not())
         // A's het+het merges into one hom call at the in-region placement and matches B's
         // merged hom call across the bound: TP(A) = TP(B) = 1.
-        .stdout(predicate::str::contains("| ALL | 1 | 1 | 0 | 0 | 1.0000 | 1.0000 | 1.0000 |"));
+        .stdout(table_row(
+            "| ALL | 1 | 1 | 0 | 0 | 100.0% | 100.0% | 100.0% |",
+        ));
 
     // The in-region placement must not be evicted in favour of the out-of-region one, and its
     // out-of-region partner is reported (with no distance to the region bound).
@@ -1645,7 +1714,10 @@ fn test_equivalent_indel_merge_is_symmetric_and_ignores_dropped_filtered_copies(
     let dir = tempdir().unwrap();
     let fa = dir.path().join("ref.fa");
     // 1-based: 1..10 C's, 11..20 A's. 10:CA>C, 15:AA>A and 19:AA>A are the same 1bp deletion.
-    write_file(&fa, &format!(">chr1\nCCCCCCCCCCAAAAAAAAAA{}\n", "ACGT".repeat(20)));
+    write_file(
+        &fa,
+        &format!(">chr1\nCCCCCCCCCCAAAAAAAAAA{}\n", "ACGT".repeat(20)),
+    );
     let header = "\
 ##fileformat=VCFv4.2
 ##contig=<ID=chr1,length=100>
@@ -1674,7 +1746,10 @@ fn test_equivalent_indel_merge_is_symmetric_and_ignores_dropped_filtered_copies(
         ),
     ];
     for (name, x, y, want_categories) in cases {
-        let (x_vcf, y_vcf) = (dir.path().join(format!("{name}_x.vcf")), dir.path().join(format!("{name}_y.vcf")));
+        let (x_vcf, y_vcf) = (
+            dir.path().join(format!("{name}_x.vcf")),
+            dir.path().join(format!("{name}_y.vcf")),
+        );
         write_file(&x_vcf, &format!("{header}{x}"));
         write_file(&y_vcf, &format!("{header}{y}"));
         for (a_vcf, b_vcf, order) in [(&x_vcf, &y_vcf, "xy"), (&y_vcf, &x_vcf, "yx")] {
@@ -1693,7 +1768,9 @@ fn test_equivalent_indel_merge_is_symmetric_and_ignores_dropped_filtered_copies(
                 .assert()
                 .success()
                 // One genotype-level TP on each side, no FN/FP, whichever VCF is A.
-                .stdout(predicate::str::contains("| ALL | 1 | 1 | 0 | 0 | 1.0000 | 1.0000 | 1.0000 |"));
+                .stdout(table_row(
+                    "| ALL | 1 | 1 | 0 | 0 | 100.0% | 100.0% | 100.0% |",
+                ));
             let (_, rows) = parse_tsv(&dir.path().join(format!("{name}_{order}.variants.tsv")));
             let got: Vec<&str> = rows.iter().map(|r| r["category"].as_str()).collect();
             assert_eq!(got, want_categories, "case {name}, order {order}");
@@ -1712,7 +1789,9 @@ const GT_HEADER: &str = "\
 fn write_gt_vcf(path: &Path, records: &[(u64, &str, &str, &str)]) {
     let mut s = GT_HEADER.to_string();
     for (pos, r, a, gt) in records {
-        s.push_str(&format!("chr1\t{pos}\t.\t{r}\t{a}\t50\tPASS\t.\tGT\t{gt}\n"));
+        s.push_str(&format!(
+            "chr1\t{pos}\t.\t{r}\t{a}\t50\tPASS\t.\tGT\t{gt}\n"
+        ));
     }
     write_file(path, &s);
 }
@@ -1758,7 +1837,11 @@ fn test_exact_matches_are_haplotype_context() {
     let dir = tempdir().unwrap();
     write_fasta_with_patches(
         &dir.path().join("ref.fa"),
-        &[("chr1", 600, &[(101, "CAAAAG"), (201, "CAGA"), (301, "CAAAAG")])],
+        &[(
+            "chr1",
+            600,
+            &[(101, "CAAAAG"), (201, "CAGA"), (301, "CAAAAG")],
+        )],
     );
     write_gt_vcf(
         &dir.path().join("a.vcf"),
@@ -1805,7 +1888,10 @@ fn test_exact_matches_are_haplotype_context() {
 #[test]
 fn test_region_applies_after_matching() {
     let dir = tempdir().unwrap();
-    write_fasta_with_patches(&dir.path().join("ref.fa"), &[("chr1", 600, &[(401, "CAAAAAAG")])]);
+    write_fasta_with_patches(
+        &dir.path().join("ref.fa"),
+        &[("chr1", 600, &[(401, "CAAAAAAG")])],
+    );
     write_gt_vcf(
         &dir.path().join("a.vcf"),
         &[(401, "CA", "C", "0/1"), (450, "C", "G", "0/1")],
@@ -1814,11 +1900,17 @@ fn test_region_applies_after_matching() {
     // at 450 and its B-only SNP at 500 are outside --region too and must not be counted.
     write_gt_vcf(
         &dir.path().join("b.vcf"),
-        &[(406, "AA", "A", "0/1"), (450, "C", "G", "0/1"), (500, "T", "A", "0/1")],
+        &[
+            (406, "AA", "A", "0/1"),
+            (450, "C", "G", "0/1"),
+            (500, "T", "A", "0/1"),
+        ],
     );
     run_snpindel(dir.path(), "reg", &["--region", "chr1:395-403"])
         .success()
-        .stdout(predicate::str::contains("| ALL | 1 | 1 | 0 | 0 | 1.0000 | 1.0000 | 1.0000 |"));
+        .stdout(table_row(
+            "| ALL | 1 | 1 | 0 | 0 | 100.0% | 100.0% | 100.0% |",
+        ));
     let (_, rows) = parse_tsv(&dir.path().join("reg.variants.tsv"));
     let got: Vec<(&str, &str, &str)> = rows
         .iter()
@@ -1830,7 +1922,10 @@ fn test_region_applies_after_matching() {
             )
         })
         .collect();
-    assert_eq!(got, vec![("401", "hap_match", "1"), ("406", "hap_match", ".")]);
+    assert_eq!(
+        got,
+        vec![("401", "hap_match", "1"), ("406", "hap_match", ".")]
+    );
 }
 
 #[test]
@@ -1843,7 +1938,9 @@ fn test_multiallelic_records_are_rejected() {
         .failure()
         .stderr(predicate::str::contains("Multiallelic record"))
         .stderr(predicate::str::contains("chr1:301 (ALT=A,T)"))
-        .stderr(predicate::str::contains("sample GT 1/2 carries more than one ALT"))
+        .stderr(predicate::str::contains(
+            "sample GT 1/2 carries more than one ALT",
+        ))
         .stderr(predicate::str::contains("--normalize"));
 
     // Spanning-deletion `*` and gVCF `<NON_REF>` placeholder ALTs are not real alleles.
@@ -1970,7 +2067,9 @@ fn test_multiallelic_non_carrier_and_single_alt_in_sample_mode() {
     );
     run_snpindel(dir.path(), "cohort_ok", &[])
         .success()
-        .stdout(predicate::str::contains("| ALL | 2 | 2 | 0 | 0 | 1.0000 | 1.0000 | 1.0000 |"));
+        .stdout(table_row(
+            "| ALL | 2 | 2 | 0 | 0 | 100.0% | 100.0% | 100.0% |",
+        ));
 
     // Site-only multiallelic records are still rejected.
     let site_only = "\
@@ -1989,12 +2088,19 @@ chr1\t10\t.\tC\tA,T\t50\tPASS\t.
 #[test]
 fn test_split_unmatched_side_keeps_sorted_order_and_clean_overlaps() {
     let dir = tempdir().unwrap();
-    write_fasta_with_patches(&dir.path().join("ref.fa"), &[("chr1", 300, &[(20, "CG"), (200, "A")])]);
+    write_fasta_with_patches(
+        &dir.path().join("ref.fa"),
+        &[("chr1", 300, &[(20, "CG"), (200, "A")])],
+    );
     // At 20..21: A's 20:C>T 0/1 + 21:G>A 0/1 match B's 20:CG>TA 0/1, splitting off B's
     // two-sided gt_mismatch 21:G>A 1/1 as b_only_pass. Pos 200 sits later on the same contig.
     write_gt_vcf(
         &dir.path().join("a.vcf"),
-        &[(20, "C", "T", "0/1"), (21, "G", "A", "0/1"), (200, "A", "G", "0/1")],
+        &[
+            (20, "C", "T", "0/1"),
+            (21, "G", "A", "0/1"),
+            (200, "A", "G", "0/1"),
+        ],
     );
     write_gt_vcf(
         &dir.path().join("b.vcf"),
@@ -2075,7 +2181,10 @@ fn test_event_groups_ignores_flanking_anchor_snps_but_blocks_internal_edits() {
     // Blocks 1 & 2 merge and match cleanly (0 discordant rows); Block 3 stays unmerged.
     assert_eq!(
         categories(&dir.path().join("anchor_block.variants.tsv")),
-        owned(&[("302", "CA", "C", "gt_mismatch"), ("307", "AA", "A", "a_only_pass")])
+        owned(&[
+            ("302", "CA", "C", "gt_mismatch"),
+            ("307", "AA", "A", "a_only_pass")
+        ])
     );
 }
 
@@ -2129,7 +2238,10 @@ fn test_two_sided_hap_match_prefixes_overlapping_other() {
 fn test_plan_merges_keeps_in_region_over_gt_matching_out_of_region() {
     let dir = tempdir().unwrap();
     // 1-based: 1..10 C's, 11..20 A's. --region chr1:1-12 cuts the A run.
-    write_file(&dir.path().join("ref.fa"), &format!(">chr1\nCCCCCCCCCCAAAAAAAAAA{}\n", "ACGT".repeat(10)));
+    write_file(
+        &dir.path().join("ref.fa"),
+        &format!(">chr1\nCCCCCCCCCCAAAAAAAAAA{}\n", "ACGT".repeat(10)),
+    );
     // A has an in-region 1/1 placement (pos 10) and an out-of-region 0/1 placement (pos 19).
     // B has an out-of-region 0/1 placement (pos 15). Even though pos 19 agrees with B's 0/1 GT,
     // Phase 0 must NOT evict in-region pos 10 (which would drop the locus from the region).
@@ -2143,8 +2255,8 @@ fn test_plan_merges_keeps_in_region_over_gt_matching_out_of_region() {
         .success()
         // Genotype-level: 0 TP, 1 FN, 1 FP (both sides of the hap_gt_mismatch group);
         // Allele-level: 1 TP on each side (10:CA>C 1/1 <-> 15:AA>A 0/1).
-        .stdout(predicate::str::contains("| ALL | 0 | 0 | 1 | 1 |"))
-        .stdout(predicate::str::contains("| ALL | 1 | 1 | 0 | 0 |"));
+        .stdout(table_row("| ALL | 0 | 0 | 1 | 1 |"))
+        .stdout(table_row("| ALL | 1 | 1 | 0 | 0 |"));
 
     assert_eq!(
         categories(&dir.path().join("keep_in_reg.variants.tsv")),
@@ -2169,7 +2281,10 @@ fn test_filtered_pass_ref_mismatch_reported_in_summary_and_stderr() {
 ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
 ";
-    write_file(&dir.path().join("a.vcf"), &format!("{header}chr1\t2\t.\tCG\tTA\t50\tPASS\t.\tGT\t0/1\n"));
+    write_file(
+        &dir.path().join("a.vcf"),
+        &format!("{header}chr1\t2\t.\tCG\tTA\t50\tPASS\t.\tGT\t0/1\n"),
+    );
     write_file(
         &dir.path().join("b.vcf"),
         &format!(
@@ -2183,9 +2298,15 @@ chr1\t3\t.\tG\tA\t50\tLowQual\t.\tGT\t0/1\n"
         .stderr(predicate::str::contains(
             "3 VCF record(s) (A=1, B=2) had a REF allele that did not match the FASTA",
         ))
-        .stdout(predicate::str::contains("REF/FASTA mismatches:** A=1, B=2 record(s)"))
-        .stdout(predicate::str::contains("filter-aware (PASS vs filtered, allele-level)"))
-        .stdout(predicate::str::contains("(1 cluster(s) with REF/FASTA mismatch)"));
+        .stdout(predicate::str::contains(
+            "REF/FASTA mismatches:** A=1, B=2 record(s)",
+        ))
+        .stdout(predicate::str::contains(
+            "filter-aware (PASS vs filtered, allele-level)",
+        ))
+        .stdout(predicate::str::contains(
+            "(1 cluster(s) with REF/FASTA mismatch)",
+        ));
 }
 
 #[test]
@@ -2280,7 +2401,12 @@ chr1\t60\t.\tC\tG\t50\tPASS\t.\tGT:AD:FREQ\t0/1:65,35:35%
     run_snpindel(
         dir.path(),
         "vaf_override",
-        &["--vaf-a", "INFO:CUSTOM_AF,INFO:AF,FORMAT:AD", "--vaf-b", "FORMAT:FREQ"],
+        &[
+            "--vaf-a",
+            "INFO:CUSTOM_AF,INFO:AF,FORMAT:AD",
+            "--vaf-b",
+            "FORMAT:FREQ",
+        ],
     )
     .success()
     .stdout(predicate::str::contains(
@@ -2732,7 +2858,10 @@ chr1\t250\t.\tCG\tC\t50\tPASS\t.\tGT:VAF\t0/1:0.25
         .unwrap()
         .args([
             "report",
-            &format!("ALL={}", dir.path().join("sample1.variants.tsv").to_str().unwrap()),
+            &format!(
+                "ALL={}",
+                dir.path().join("sample1.variants.tsv").to_str().unwrap()
+            ),
         ])
         .assert()
         .failure()
@@ -2748,4 +2877,147 @@ chr1\t250\t.\tCG\tC\t50\tPASS\t.\tGT:VAF\t0/1:0.25
         .assert()
         .failure()
         .stderr(predicate::str::contains("reserved"));
+}
+
+#[test]
+fn test_missing_gt_vaf_fallback() {
+    let dir = tempdir().unwrap();
+    let fa = dir.path().join("ref.fa");
+    write_fasta_with_patches(
+        &fa,
+        &[(
+            "chr1",
+            1000,
+            &[
+                (100, "A"),
+                (200, "C"),
+                (300, "G"),
+                (400, "T"),
+                (500, "CG"),
+                (600, "CG"),
+                (700, "A"),
+            ],
+        )],
+    );
+    let header = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=1000>
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
+##FORMAT=<ID=AF,Number=A,Type=Float,Description=\"Allele fraction\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+";
+    let a_vcf = dir.path().join("a.vcf");
+    let b_vcf = dir.path().join("b.vcf");
+    // 100: no GT, VAFs agree -> shared_pass;   200: no GT, VAFs disagree -> gt_mismatch
+    // 300: A has GT, B has no FORMAT/GT, VAFs agree -> shared_pass
+    // 400: no GT, A lacks VAF -> shared_pass (missing VAF is never a mismatch)
+    // 500: two no-GT SNPs vs an MNV with agreeing VAF -> hap_match
+    // 600: same but VAFs disagree -> hap_gt_mismatch
+    // 700: both genotyped, GTs differ -> gt_mismatch (VAF is not consulted)
+    write_file(
+        &a_vcf,
+        &format!(
+            "{header}chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:AF\t./.:0.30\n\
+chr1\t200\t.\tC\tT\t50\tPASS\t.\tGT:AF\t./.:0.30\n\
+chr1\t300\t.\tG\tA\t50\tPASS\t.\tGT:AF\t0/1:0.50\n\
+chr1\t400\t.\tT\tC\t50\tPASS\t.\tGT\t./.\n\
+chr1\t500\t.\tC\tT\t50\tPASS\t.\tGT:AF\t./.:0.20\n\
+chr1\t501\t.\tG\tA\t50\tPASS\t.\tGT:AF\t./.:0.20\n\
+chr1\t600\t.\tC\tT\t50\tPASS\t.\tGT:AF\t./.:0.20\n\
+chr1\t601\t.\tG\tA\t50\tPASS\t.\tGT:AF\t./.:0.20\n\
+chr1\t700\t.\tA\tG\t50\tPASS\t.\tGT:AF\t0/1:0.50\n"
+        ),
+    );
+    write_file(
+        &b_vcf,
+        &format!(
+            "{header}chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:AF\t./.:0.32\n\
+chr1\t200\t.\tC\tT\t50\tPASS\t.\tGT:AF\t./.:0.04\n\
+chr1\t300\t.\tG\tA\t50\tPASS\t.\tAF\t0.45\n\
+chr1\t400\t.\tT\tC\t50\tPASS\t.\tGT:AF\t./.:0.20\n\
+chr1\t500\t.\tCG\tTA\t50\tPASS\t.\tGT:AF\t./.:0.21\n\
+chr1\t600\t.\tCG\tTA\t50\tPASS\t.\tGT:AF\t./.:0.04\n\
+chr1\t700\t.\tA\tG\t50\tPASS\t.\tGT:AF\t1/1:0.50\n"
+        ),
+    );
+
+    let run = |prefix: &Path, a: &Path, b: &Path, extra: &[&str]| {
+        let mut cmd = Command::cargo_bin("vcfcmp").unwrap();
+        cmd.args(["snpindel", "--prefix", prefix.to_str().unwrap(), "--fasta"])
+            .arg(&fa)
+            .args(extra)
+            .arg(a)
+            .arg(b);
+        cmd.assert()
+    };
+    let counts = |prefix: &Path| {
+        let (_, rows) = parse_tsv(&prefix.with_extension("variants.tsv"));
+        let mut c: HashMap<String, usize> = HashMap::new();
+        for r in &rows {
+            *c.entry(r["category"].clone()).or_default() += 1;
+        }
+        (c, rows)
+    };
+
+    // Default (`skip`): no-GT records are dropped; only 300 (A only) and 700 remain.
+    let p_skip = dir.path().join("skip");
+    run(&p_skip, &a_vcf, &b_vcf, &[])
+        .success()
+        .stdout(predicate::str::contains(
+            "Skipped records without FORMAT/GT:** A=0, B=1",
+        ));
+    let (c, _) = counts(&p_skip);
+    assert_eq!(c.get("a_only_pass"), Some(&1));
+    assert_eq!(c.get("gt_mismatch"), Some(&1));
+    assert_eq!(c.values().sum::<usize>(), 2);
+
+    let p_vaf = dir.path().join("vaf");
+    run(&p_vaf, &a_vcf, &b_vcf, &["--missing-gt", "vaf"])
+        .success()
+        .stdout(predicate::str::contains("kept no-GT records: A=7, B=6"));
+    let (c, rows) = counts(&p_vaf);
+    let cat_at = |pos: &str, r#ref: &str| {
+        rows.iter()
+            .find(|r| r["pos"] == pos && r["ref"] == r#ref)
+            .unwrap_or_else(|| panic!("row {pos} {}", r#ref))["category"]
+            .clone()
+    };
+    assert_eq!(cat_at("100", "A"), "shared_pass");
+    assert_eq!(cat_at("200", "C"), "gt_mismatch");
+    assert_eq!(cat_at("300", "G"), "shared_pass");
+    assert_eq!(cat_at("400", "T"), "shared_pass");
+    assert_eq!(cat_at("500", "C"), "hap_match");
+    assert_eq!(cat_at("501", "G"), "hap_match");
+    assert_eq!(cat_at("500", "CG"), "hap_match");
+    assert_eq!(cat_at("600", "C"), "hap_gt_mismatch");
+    assert_eq!(cat_at("600", "CG"), "hap_gt_mismatch");
+    assert_eq!(cat_at("700", "A"), "gt_mismatch");
+    assert_eq!(c.values().sum::<usize>(), 11);
+    let r100 = rows.iter().find(|r| r["pos"] == "100").unwrap();
+    assert_eq!(r100["a_gt"], "./.");
+
+    // Site-only B (INFO/AF) vs sample A: rejected by default, compared by VAF with the flag.
+    let site_vcf = dir.path().join("site.vcf");
+    write_file(
+        &site_vcf,
+        "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=1000>
+##INFO=<ID=AF,Number=A,Type=Float,Description=\"Allele fraction\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO
+chr1\t100\t.\tA\tG\t50\tPASS\tAF=0.32
+chr1\t200\t.\tC\tT\t50\tPASS\tAF=0.04
+",
+    );
+    let p_mixed = dir.path().join("mixed");
+    run(&p_mixed, &a_vcf, &site_vcf, &[])
+        .failure()
+        .stderr(predicate::str::contains("--missing-gt vaf"));
+    run(&p_mixed, &a_vcf, &site_vcf, &["--missing-gt", "vaf"])
+        .success()
+        .stdout(predicate::str::contains("A sample `S1` vs site-only B"));
+    let (_, rows) = counts(&p_mixed);
+    let cat = |pos: &str| rows.iter().find(|r| r["pos"] == pos).unwrap()["category"].clone();
+    assert_eq!(cat("100"), "shared_pass");
+    assert_eq!(cat("200"), "gt_mismatch");
 }

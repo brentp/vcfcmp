@@ -7,9 +7,9 @@ use anyhow::{Context, Result};
 
 use crate::aggregate::{
     AggregateReport, BinCounts, DualModeGrid, DualVafHistograms, MatchMode, RegionStratum,
-    TypeVafGrid, VAR_TYPE_LABELS, VafBins, VafConcordance, VafHistograms,
+    TypeVafGrid, VAR_TYPE_LABELS, VafConcordance, VafHistograms,
 };
-use crate::vaf::format_vaf;
+use crate::vaf::{VafBins, format_vaf};
 
 fn ensure_parent_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent()
@@ -38,8 +38,8 @@ fn fmt_opt_pct(v: Option<f64>) -> String {
 /// Write the machine-readable tidy TSV report (`<prefix>.report.tsv`).
 pub fn write_aggregate_tsv(path: &Path, report: &AggregateReport) -> Result<()> {
     ensure_parent_dir(path)?;
-    let file = File::create(path)
-        .with_context(|| format!("Failed to create report TSV {:?}", path))?;
+    let file =
+        File::create(path).with_context(|| format!("Failed to create report TSV {:?}", path))?;
     let mut w = BufWriter::new(file);
 
     writeln!(
@@ -121,8 +121,24 @@ fn write_entity_tsv<W: Write>(
     for mode in [MatchMode::Allele, MatchMode::Genotype] {
         write_grid_tsv(w, sample, mode, "ALL", "all", overall.get(mode), vaf_bins)?;
         for reg in regions {
-            write_grid_tsv(w, sample, mode, &reg.name, "in", reg.inside.get(mode), vaf_bins)?;
-            write_grid_tsv(w, sample, mode, &reg.name, "out", reg.outside.get(mode), vaf_bins)?;
+            write_grid_tsv(
+                w,
+                sample,
+                mode,
+                &reg.name,
+                "in",
+                reg.inside.get(mode),
+                vaf_bins,
+            )?;
+            write_grid_tsv(
+                w,
+                sample,
+                mode,
+                &reg.name,
+                "out",
+                reg.outside.get(mode),
+                vaf_bins,
+            )?;
         }
     }
     Ok(())
@@ -309,8 +325,8 @@ pub fn write_aggregate_html(path: &Path, report: &AggregateReport) -> Result<()>
     out.push_str(&safe_json);
     out.push_str(HTML_BODY_AND_SCRIPT);
 
-    let mut f = File::create(path)
-        .with_context(|| format!("Failed to create HTML report {:?}", path))?;
+    let mut f =
+        File::create(path).with_context(|| format!("Failed to create HTML report {:?}", path))?;
     f.write_all(out.as_bytes())
         .with_context(|| format!("Failed to write HTML report {:?}", path))?;
     Ok(())

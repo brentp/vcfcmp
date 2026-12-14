@@ -374,8 +374,7 @@ pub fn annotate_discordant(
     // Run embedded vep-rs engine directly in-process (lazy per-chromosome cache loading).
     let config = vep_config::Config::from_argv(argv)
         .map_err(|e| anyhow::anyhow!("Embedded vep-rs configuration error: {e}"))?;
-    let runner = Runner::new(config)
-        .context("Failed to initialize embedded vep-rs runner")?;
+    let runner = Runner::new(config).context("Failed to initialize embedded vep-rs runner")?;
     runner
         .run_with(Teardown::Release)
         .context("Embedded vep-rs annotation failed")?;

@@ -70,10 +70,16 @@ impl VariantKey {
         }
         let r = self.ref_allele.as_bytes()[0].to_ascii_uppercase();
         let a = self.alt_allele.as_bytes()[0].to_ascii_uppercase();
-        if r == a || !matches!(r, b'A' | b'C' | b'G' | b'T') || !matches!(a, b'A' | b'C' | b'G' | b'T') {
+        if r == a
+            || !matches!(r, b'A' | b'C' | b'G' | b'T')
+            || !matches!(a, b'A' | b'C' | b'G' | b'T')
+        {
             return None;
         }
-        Some(matches!((r, a), (b'A', b'G') | (b'G', b'A') | (b'C', b'T') | (b'T', b'C')))
+        Some(matches!(
+            (r, a),
+            (b'A', b'G') | (b'G', b'A') | (b'C', b'T') | (b'T', b'C')
+        ))
     }
 }
 
@@ -116,6 +122,16 @@ pub enum GenotypeClass {
     HaploidAlt,
     /// Polyploid carrying `alt_count` copies out of `ploidy`.
     Polyploid { alt_count: u8, ploidy: u8 },
+    /// Sample column present but no genotype (no FORMAT/GT, or all alleles missing such as
+    /// `./.`); only kept with `--missing-gt vaf`.
+    Missing,
+}
+
+impl GenotypeClass {
+    /// Whether this call carries a genotype that can be compared (not site-only or missing).
+    pub fn has_genotype(&self) -> bool {
+        !matches!(self, GenotypeClass::SiteOnly | GenotypeClass::Missing)
+    }
 }
 
 impl fmt::Display for GenotypeClass {
@@ -129,6 +145,7 @@ impl fmt::Display for GenotypeClass {
             GenotypeClass::Polyploid { alt_count, ploidy } => {
                 write!(f, "{alt_count}/{ploidy}_alt")
             }
+            GenotypeClass::Missing => write!(f, "./."),
         }
     }
 }

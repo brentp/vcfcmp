@@ -226,12 +226,21 @@ mod tests {
         bytes[12_000..12_005].copy_from_slice(b"CCCCC");
         bytes[75_000..75_005].copy_from_slice(b"GGGGG");
         // 12000 - 2001 + 1 = 10000
-        assert_eq!(distance_to_homopolymer(&bytes, &vk(2_000, "A", "G"), 5), Some(10_000));
+        assert_eq!(
+            distance_to_homopolymer(&bytes, &vk(2_000, "A", "G"), 5),
+            Some(10_000)
+        );
         // 75000 - 70001 + 1 = 5000
-        assert_eq!(distance_to_homopolymer(&bytes, &vk(70_000, "A", "G"), 5), Some(5_000));
+        assert_eq!(
+            distance_to_homopolymer(&bytes, &vk(70_000, "A", "G"), 5),
+            Some(5_000)
+        );
         // Nearest homopolymer is > MAX_HOMOPOLYMER_SEARCH_BP away on both sides.
         let mut far = b"ACGT".repeat(40_000);
         far[0..5].copy_from_slice(b"TTTTT");
-        assert_eq!(distance_to_homopolymer(&far, &vk(80_000, "A", "G"), 5), None);
+        assert_eq!(
+            distance_to_homopolymer(&far, &vk(80_000, "A", "G"), 5),
+            None
+        );
     }
 }

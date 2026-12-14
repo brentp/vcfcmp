@@ -12,15 +12,18 @@ use crate::haplotype::{
 use crate::homopolymer::annotate_homopolymer_distance;
 use crate::reference::Reference;
 use crate::region::RegionSet;
+use crate::vaf::VafBins;
 use crate::variant::{GenotypeClass, VarType, VariantKey, VariantRecord, is_symbolic};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Category {
-    /// Same normalized key in A and B, both PASS, same genotype. Always emitted in TSV.
+    /// Same normalized key in A and B, both PASS, same genotype (with `--missing-gt vaf`, VAFs
+    /// agree instead when either side lacks a genotype). Always emitted in TSV.
     SharedPass,
     /// Different representation, same genotype-aware haplotypes (both PASS).
     HapMatch,
-    /// Same key in A and B, both PASS, different genotype.
+    /// Same key in A and B, both PASS, different genotype (with `--missing-gt vaf`, VAFs disagree
+    /// when either side lacks a genotype).
     GtMismatch,
     /// Different representation, same alleles but different genotypes (both PASS).
     HapGtMismatch,
@@ -311,7 +314,11 @@ pub struct DiscordantVariant {
 
 impl DiscordantVariant {
     fn side(&self, side_a: bool) -> Option<&SideCall> {
-        if side_a { self.a.as_ref() } else { self.b.as_ref() }
+        if side_a {
+            self.a.as_ref()
+        } else {
+            self.b.as_ref()
+        }
     }
 }
 
@@ -480,6 +487,50 @@ pub struct CompareOptions<'a> {
     pub overlap_slop: u64,
     pub homopolymer_min_len: u64,
     pub include_filtered: bool,
+    /// `Some` with `--missing-gt vaf`: wherever either side lacks a genotype, VAF agreement under
+    /// these bins decides whether the calls match.
+    pub missing_gt_vaf: Option<&'a VafBins>,
+}
+
+/// Whether a pair of calls at the same allele agree: genotypes must be equal, unless
+/// `missing_gt_vaf` is set and either side has no genotype, in which case their VAFs must not
+/// disagree (a missing VAF on either side counts as agreement).
+fn calls_agree(
+    a_gt: &GenotypeClass,
+    a_vaf: Option<f64>,
+    b_gt: &GenotypeClass,
+    b_vaf: Option<f64>,
+    missing_gt_vaf: Option<&VafBins>,
+) -> bool {
+    match missing_gt_vaf {
+        Some(bins) if !a_gt.has_genotype() || !b_gt.has_genotype() => {
+            !bins.classify_pair(a_vaf, b_vaf).is_mismatch()
+        }
+        _ => a_gt == b_gt,
+    }
+}
+
+/// With `--missing-gt vaf`, an allele-level haplotype match (`hap_gt_mismatch`) in which any
+/// member lacks a genotype is a `hap_match` when every A/B VAF pair in it agrees.
+fn vaf_rescued_target(
+    target: Category,
+    m: &crate::haplotype::HaplotypeMatch,
+    rows: &[ContigRow],
+    missing_gt_vaf: Option<&VafBins>,
+) -> Category {
+    let (Some(bins), Category::HapGtMismatch) = (missing_gt_vaf, target) else {
+        return target;
+    };
+    let a_calls = || m.a_ids.iter().filter_map(|&i| rows[i].row.a.as_ref());
+    let b_calls = || m.b_ids.iter().filter_map(|&i| rows[i].row.b.as_ref());
+    let any_missing = a_calls().chain(b_calls()).any(|c| !c.gt.has_genotype());
+    let vafs_agree =
+        a_calls().all(|a| b_calls().all(|b| !bins.classify_pair(a.vaf, b.vaf).is_mismatch()));
+    if any_missing && vafs_agree {
+        Category::HapMatch
+    } else {
+        target
+    }
 }
 
 pub type VariantMap = HashMap<VariantKey, VariantRecord>;
@@ -565,7 +616,9 @@ pub fn compare_contig(
 
         let category = match (opt_a, opt_b) {
             (Some(a), Some(b)) => match (a.is_pass(), b.is_pass()) {
-                (true, true) if a.gt == b.gt => Category::SharedPass,
+                (true, true) if calls_agree(&a.gt, a.vaf, &b.gt, b.vaf, opts.missing_gt_vaf) => {
+                    Category::SharedPass
+                }
                 (true, true) => Category::GtMismatch,
                 (true, false) => Category::APassBFilt,
                 (false, true) => Category::AFiltBPass,
@@ -652,15 +705,20 @@ pub fn compare_contig(
 
     // Phase 2: Local haplotype reconciliation across the 5 passes.
     for (pass, group) in &PASSES {
-        let a_vars = candidates(&rows, pass.a_cats, true);
-        let b_vars = candidates(&rows, pass.b_cats, false);
+        // With `--missing-gt vaf`, a call without a genotype (site-only included) is left out of
+        // genotype-aware matching for the allele-level pass, where its VAF is checked.
+        let skip_no_gt = opts.missing_gt_vaf.is_some() && pass.mode == MatchMode::Genotype;
+        let a_vars = candidates(&rows, pass.a_cats, true, skip_no_gt);
+        let b_vars = candidates(&rows, pass.b_cats, false, skip_no_gt);
         let context = if a_vars.is_empty() || b_vars.is_empty() {
             HapContext::default()
         } else {
             pass_context(pass, &rows, &shared_pass, a_map)
         };
         let matches = {
-            let report = result.haplotype.get_or_insert_with(HaplotypeReport::default);
+            let report = result
+                .haplotype
+                .get_or_insert_with(HaplotypeReport::default);
             let summary = match group {
                 PassGroup::Genotype => &mut report.genotype,
                 PassGroup::Allele => &mut report.allele,
@@ -673,6 +731,7 @@ pub fn compare_contig(
             if m.a_ids.len() == 1 && m.b_ids.len() == 1 && m.a_ids[0] == m.b_ids[0] {
                 continue;
             }
+            let target = vaf_rescued_target(pass.target, &m, &rows, opts.missing_gt_vaf);
             let a_labels: Vec<(usize, String)> = m
                 .a_ids
                 .iter()
@@ -702,16 +761,24 @@ pub fn compare_contig(
 
                 // If a two-sided row matched on only one side, split off the unmatched side.
                 let split_row = match (in_a, in_b) {
-                    (true, false) if row.b.is_some() => {
-                        Some(split_unmatched_side(row, true, &a_idx, &b_idx, overlap_slop))
-                    }
-                    (false, true) if row.a.is_some() => {
-                        Some(split_unmatched_side(row, false, &a_idx, &b_idx, overlap_slop))
-                    }
+                    (true, false) if row.b.is_some() => Some(split_unmatched_side(
+                        row,
+                        true,
+                        &a_idx,
+                        &b_idx,
+                        overlap_slop,
+                    )),
+                    (false, true) if row.a.is_some() => Some(split_unmatched_side(
+                        row,
+                        false,
+                        &a_idx,
+                        &b_idx,
+                        overlap_slop,
+                    )),
                     _ => None,
                 };
 
-                row.category = pass.target;
+                row.category = target;
                 row.hap_group = Some(global_hap_group);
                 let two_sided = row.a.is_some() && row.b.is_some();
                 for (active, prefix, labels) in [(in_a, "b:", &b_labels), (in_b, "a:", &a_labels)] {
@@ -879,10 +946,17 @@ fn event_groups(
             let any_pass = keys.iter().any(|k| map[k].is_pass());
             let (pool, dropped): (Vec<_>, Vec<_>) =
                 keys.into_iter().partition(|k| map[k].is_pass() == any_pass);
-            let upgrade = !blocked
-                && pool.len() == 2
-                && pool.iter().all(|k| map[k].gt == GenotypeClass::Het);
-            (ce, EventGroup { pool, dropped, upgrade, blocked })
+            let upgrade =
+                !blocked && pool.len() == 2 && pool.iter().all(|k| map[k].gt == GenotypeClass::Het);
+            (
+                ce,
+                EventGroup {
+                    pool,
+                    dropped,
+                    upgrade,
+                    blocked,
+                },
+            )
         })
         .collect()
 }
@@ -911,7 +985,11 @@ fn plan_merges(
                 .iter()
                 .max_by_key(|k| {
                     let r = &map[*k];
-                    let gt = if group.upgrade { &GenotypeClass::HomAlt } else { &r.gt };
+                    let gt = if group.upgrade {
+                        &GenotypeClass::HomAlt
+                    } else {
+                        &r.gt
+                    };
                     (
                         in_region(k),
                         other_gts.contains(&gt),
@@ -981,10 +1059,18 @@ fn split_unmatched_side(
             .map(|r| r.format_overlap_summary())
             .collect()
     };
-    let (kept_other_idx, detached_other_idx) = if keep_a { (b_idx, a_idx) } else { (a_idx, b_idx) };
+    let (kept_other_idx, detached_other_idx) = if keep_a {
+        (b_idx, a_idx)
+    } else {
+        (a_idx, b_idx)
+    };
     row.overlapping_other = overlaps(kept_other_idx);
     let overlapping_other = overlaps(detached_other_idx);
-    let (a, b) = if keep_a { (None, Some(detached)) } else { (Some(detached), None) };
+    let (a, b) = if keep_a {
+        (None, Some(detached))
+    } else {
+        (Some(detached), None)
+    };
     DiscordantVariant {
         chrom: Arc::clone(&row.chrom),
         key: row.key.clone(),
@@ -1016,8 +1102,16 @@ const PASSES: [(Pass, PassGroup); 5] = [
     (
         Pass {
             mode: MatchMode::Genotype,
-            a_cats: &[Category::AOnlyPass, Category::GtMismatch, Category::APassBFilt],
-            b_cats: &[Category::BOnlyPass, Category::GtMismatch, Category::AFiltBPass],
+            a_cats: &[
+                Category::AOnlyPass,
+                Category::GtMismatch,
+                Category::APassBFilt,
+            ],
+            b_cats: &[
+                Category::BOnlyPass,
+                Category::GtMismatch,
+                Category::AFiltBPass,
+            ],
             target: Category::HapMatch,
             ctx_pair_cats: &[],
         },
@@ -1159,7 +1253,11 @@ fn clustered_with_region(
             }
             chain_hit = false;
         }
-        chain_end = if chain.is_empty() { e } else { chain_end.max(e) };
+        chain_end = if chain.is_empty() {
+            e
+        } else {
+            chain_end.max(e)
+        };
         chain_hit |= in_region(key);
         chain.push(key);
     }
@@ -1188,7 +1286,14 @@ fn partner_label(v: &DiscordantVariant, side_a: bool) -> String {
     )
 }
 
-fn candidates(rows: &[ContigRow], cats: &[Category], side_a: bool) -> Vec<HapVariant> {
+/// Unmatched rows in `cats` as haplotype candidates for one side; `skip_no_gt` leaves out calls
+/// without a genotype.
+fn candidates(
+    rows: &[ContigRow],
+    cats: &[Category],
+    side_a: bool,
+    skip_no_gt: bool,
+) -> Vec<HapVariant> {
     rows.iter()
         .enumerate()
         .filter_map(|(idx, cr)| {
@@ -1196,6 +1301,9 @@ fn candidates(rows: &[ContigRow], cats: &[Category], side_a: bool) -> Vec<HapVar
                 return None;
             }
             let side = cr.row.side(side_a)?;
+            if skip_no_gt && !side.gt.has_genotype() {
+                return None;
+            }
             Some(HapVariant {
                 id: idx,
                 shared_id: None,
@@ -1223,7 +1331,15 @@ fn allele_matches(
     context: &HapContext,
 ) -> Vec<crate::haplotype::HaplotypeMatch> {
     let mut scratch = HaplotypeSummary::default();
-    reconcile_contig(chrom, Some(seq), a, b, context, MatchMode::Allele, &mut scratch)
+    reconcile_contig(
+        chrom,
+        Some(seq),
+        a,
+        b,
+        context,
+        MatchMode::Allele,
+        &mut scratch,
+    )
 }
 
 fn row_hvs(rows: &[ContigRow], ids: impl IntoIterator<Item = usize>) -> Vec<HapVariant> {
@@ -1318,11 +1434,10 @@ impl<'a> SideDedup<'a> {
                 continue;
             }
             let (fs, fe) = flex_span(self.seq, &rows[i].row.key);
-            for iv in self
-                .side_idx
-                .lapper
-                .find(fs.saturating_sub(HAP_WINDOW_BP), fe.saturating_add(HAP_WINDOW_BP))
-            {
+            for iv in self.side_idx.lapper.find(
+                fs.saturating_sub(HAP_WINDOW_BP),
+                fe.saturating_add(HAP_WINDOW_BP),
+            ) {
                 let key = &self.side_idx.records[iv.val].key;
                 if reference.contains(key) {
                     nearby.insert(key);
@@ -1347,13 +1462,23 @@ impl<'a> SideDedup<'a> {
         // both sides so repeat-breaking variants (e.g. a SNP inside a repeat, matched or unmatched)
         // are respected.
         loop {
-            let u_vars = row_hvs(rows, unmatched.iter().copied().filter(|&i| !rows[i].removed));
+            let u_vars = row_hvs(
+                rows,
+                unmatched.iter().copied().filter(|&i| !rows[i].removed),
+            );
             if u_vars.is_empty() {
                 break;
             }
             let mut progressed = false;
-            for m in allele_matches(self.chrom, self.seq, &ref_vars, &u_vars, &HapContext::default()) {
-                let used: Vec<HapVariant> = m.a_ids.iter().map(|&id| ref_vars[id].clone()).collect();
+            for m in allele_matches(
+                self.chrom,
+                self.seq,
+                &ref_vars,
+                &u_vars,
+                &HapContext::default(),
+            ) {
+                let used: Vec<HapVariant> =
+                    m.a_ids.iter().map(|&id| ref_vars[id].clone()).collect();
                 let cand = row_hvs(rows, m.b_ids);
                 for i in self.confirm_local(&used, &cand, pass_only) {
                     progressed |= self.remove(rows, i);
@@ -1368,12 +1493,18 @@ impl<'a> SideDedup<'a> {
     /// Collapse multi-variant self-duplicates among remaining unmatched rows (e.g. an unmatched MNV
     /// alongside its constituent SNPs). Same-event indels were already merged in phase 0.
     fn multi_variant_self(&mut self, rows: &mut [ContigRow], indices: &[usize]) {
-        let mut active: Vec<usize> = indices.iter().copied().filter(|&i| !rows[i].removed).collect();
+        let mut active: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&i| !rows[i].removed)
+            .collect();
         if active.len() < 3 {
             return;
         }
-        let key_to_idx: HashMap<VariantKey, usize> =
-            active.iter().map(|&i| (rows[i].row.key.clone(), i)).collect();
+        let key_to_idx: HashMap<VariantKey, usize> = active
+            .iter()
+            .map(|&i| (rows[i].row.key.clone(), i))
+            .collect();
         // Test longer/more composite variants first (e.g. drop MNV in favor of constituent SNPs).
         active.sort_by(|&i, &j| {
             let (ki, kj) = (&rows[i].row.key, &rows[j].row.key);
@@ -1391,7 +1522,10 @@ impl<'a> SideDedup<'a> {
                 rows,
                 self.side_idx
                     .lapper
-                    .find(fs.saturating_sub(HAP_WINDOW_BP), fe.saturating_add(HAP_WINDOW_BP))
+                    .find(
+                        fs.saturating_sub(HAP_WINDOW_BP),
+                        fe.saturating_add(HAP_WINDOW_BP),
+                    )
                     .filter_map(|iv| key_to_idx.get(&self.side_idx.records[iv.val].key).copied())
                     .filter(|&o| o != cand && !rows[o].removed),
             );
@@ -1399,13 +1533,18 @@ impl<'a> SideDedup<'a> {
                 continue;
             }
             let cand_hv = [allele_hv(cand, &rows[cand].row.key)];
-            let matched =
-                allele_matches(self.chrom, self.seq, &cand_hv, &others, &HapContext::default())
-                    .into_iter()
-                    .any(|m| {
-                        let partner = row_hvs(rows, m.b_ids);
-                        !self.confirm_local(&cand_hv, &partner, true).is_empty()
-                    });
+            let matched = allele_matches(
+                self.chrom,
+                self.seq,
+                &cand_hv,
+                &others,
+                &HapContext::default(),
+            )
+            .into_iter()
+            .any(|m| {
+                let partner = row_hvs(rows, m.b_ids);
+                !self.confirm_local(&cand_hv, &partner, true).is_empty()
+            });
             if matched {
                 self.remove(rows, cand);
             }
@@ -1454,10 +1593,7 @@ fn dedup_side_post_reconcile(
     if !only_filt.is_empty() {
         let mut kept = shared_pass.clone();
         for cr in rows.iter() {
-            if !cr.removed
-                && cr.row.category != only_filt_cat
-                && cr.row.side(side_a).is_some()
-            {
+            if !cr.removed && cr.row.category != only_filt_cat && cr.row.side(side_a).is_some() {
                 kept.insert(cr.row.key.clone());
             }
         }
@@ -1473,7 +1609,10 @@ fn count_ref_issues(
 ) -> (u64, u64) {
     let seq_len = seq.len() as u64;
     let (mut mismatch, mut oob) = (0u64, 0u64);
-    for key in map.keys().filter(|k| keep(k) && !is_symbolic(&k.alt_allele)) {
+    for key in map
+        .keys()
+        .filter(|k| keep(k) && !is_symbolic(&k.alt_allele))
+    {
         let (s, e) = key.span();
         if e > seq_len {
             oob += 1;
@@ -1486,7 +1625,9 @@ fn count_ref_issues(
 
 /// Consolidate per-contig haplotype reconciliation diagnostics and print warnings once.
 pub fn finalize_haplotype_report(result: &mut ComparisonResult) {
-    let report = result.haplotype.get_or_insert_with(HaplotypeReport::default);
+    let report = result
+        .haplotype
+        .get_or_insert_with(HaplotypeReport::default);
 
     let mut missing: HashSet<String> = HashSet::new();
     for s in [&report.genotype, &report.allele, &report.filtered] {
