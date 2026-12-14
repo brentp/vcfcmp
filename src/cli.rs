@@ -142,6 +142,13 @@ pub struct SnpIndelArgs {
     #[arg(long = "vep-cache-dir")]
     pub vep_cache_dir: Option<PathBuf>,
 
+    /// echtvar archive (e.g. gnomAD, dbSNP) to annotate every emitted variant with; repeatable.
+    /// Each field alias in the archive becomes a column of <prefix>.variants.tsv (`.` when the
+    /// variant is absent). Matching is exact on position and alleles, so inputs should be
+    /// normalized the way the archive's source was (see --normalize)
+    #[arg(long = "echtvar", value_name = "ZIP")]
+    pub echtvar: Vec<PathBuf>,
+
     /// Path to first VCF/VCF.GZ/BCF file (A; treated as truth for Recall/Precision)
     pub a_vcf: PathBuf,
 

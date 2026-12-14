@@ -716,11 +716,39 @@ fn opt_to_string<T: ToString>(v: Option<T>) -> String {
     v.map(|x| x.to_string()).unwrap_or_else(|| ".".to_string())
 }
 
+/// Columns every `variants.tsv` starts with.
+pub const VARIANTS_TSV_COLUMNS: [&str; 19] = [
+    "chrom",
+    "pos",
+    "ref",
+    "alt",
+    "var_type",
+    "category",
+    "a_filter",
+    "b_filter",
+    "a_gt",
+    "b_gt",
+    "a_dp",
+    "a_gq",
+    "a_vaf",
+    "b_dp",
+    "b_gq",
+    "b_vaf",
+    "overlapping_other",
+    "hap_group",
+    "dist_to_homopolymer",
+];
+/// Added after [`VARIANTS_TSV_COLUMNS`] with `--region`.
+pub const VARIANTS_TSV_REGION_COLUMN: &str = "dist_to_region_bound";
+/// Added after the region column with `--vep`.
+pub const VARIANTS_TSV_VEP_COLUMNS: [&str; 3] = ["vep_impact", "vep_consequence", "vep_symbol"];
+
 pub fn write_variants_tsv(
     path: &Path,
     result: &ComparisonResult,
     has_region: bool,
     has_vep: bool,
+    echtvar_columns: &[String],
     include_filtered: bool,
 ) -> Result<()> {
     ensure_parent_dir(path)?;
@@ -728,35 +756,14 @@ pub fn write_variants_tsv(
         File::create(path).with_context(|| format!("Failed to create variants TSV {:?}", path))?;
     let mut w = BufWriter::new(file);
 
-    let mut header = vec![
-        "chrom",
-        "pos",
-        "ref",
-        "alt",
-        "var_type",
-        "category",
-        "a_filter",
-        "b_filter",
-        "a_gt",
-        "b_gt",
-        "a_dp",
-        "a_gq",
-        "a_vaf",
-        "b_dp",
-        "b_gq",
-        "b_vaf",
-        "overlapping_other",
-        "hap_group",
-        "dist_to_homopolymer",
-    ];
+    let mut header: Vec<&str> = VARIANTS_TSV_COLUMNS.to_vec();
     if has_region {
-        header.push("dist_to_region_bound");
+        header.push(VARIANTS_TSV_REGION_COLUMN);
     }
     if has_vep {
-        header.push("vep_impact");
-        header.push("vep_consequence");
-        header.push("vep_symbol");
+        header.extend(VARIANTS_TSV_VEP_COLUMNS);
     }
+    header.extend(echtvar_columns.iter().map(String::as_str));
     writeln!(w, "{}", header.join("\t"))?;
 
     for v in result
@@ -807,6 +814,9 @@ pub fn write_variants_tsv(
             } else {
                 write!(w, "\t.\t.\t.")?;
             }
+        }
+        for i in 0..echtvar_columns.len() {
+            write!(w, "\t{}", v.echtvar.get(i).map_or(".", String::as_str))?;
         }
         writeln!(w)?;
     }

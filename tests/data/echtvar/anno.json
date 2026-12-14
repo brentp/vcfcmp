@@ -1,0 +1,5 @@
+[
+  {"field": "AF", "alias": "fx_af", "multiplier": 2000000},
+  {"field": "RS", "alias": "fx_rs"},
+  {"field": "FILTER", "alias": "fx_filter"}
+]

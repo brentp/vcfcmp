@@ -1,0 +1,12 @@
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=1000>
+##contig=<ID=chr2,length=1000>
+##FILTER=<ID=AC0,Description="no alt">
+##INFO=<ID=AF,Number=A,Type=Float,Description="Allele frequency">
+##INFO=<ID=RS,Number=1,Type=Integer,Description="rs number">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO
+chr1	10	.	A	G	.	PASS	AF=0.25;RS=100
+chr1	60	.	ATG	A	.	PASS	AF=0.001;RS=200
+chr1	120	.	C	T	.	AC0	RS=300
+chr2	15	.	ACGTAC	A	.	PASS	AF=0.5;RS=400
+chr2	30	.	G	C	.	PASS	AF=0.1;RS=500

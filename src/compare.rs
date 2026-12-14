@@ -310,6 +310,8 @@ pub struct DiscordantVariant {
     pub dist_to_region_bound: Option<u64>,
     pub dist_to_homopolymer: Option<u64>,
     pub vep: Option<VepAnnotation>,
+    /// One value per `--echtvar` column (empty when no archive was given).
+    pub echtvar: Vec<String>,
 }
 
 impl DiscordantVariant {
@@ -643,6 +645,7 @@ pub fn compare_contig(
                     hap_group: None,
                     dist_to_region_bound: dist_to_bound,
                     dist_to_homopolymer: None,
+                    echtvar: Vec::new(),
                     vep: None,
                 });
             }
@@ -684,6 +687,7 @@ pub fn compare_contig(
                 hap_group: None,
                 dist_to_region_bound: dist_to_bound,
                 dist_to_homopolymer: None,
+                echtvar: Vec::new(),
                 vep: None,
             },
             in_region: key_in_region,
@@ -1081,6 +1085,7 @@ fn split_unmatched_side(
         hap_group: None,
         dist_to_region_bound: row.dist_to_region_bound,
         dist_to_homopolymer: None,
+        echtvar: Vec::new(),
         vep: None,
     }
 }

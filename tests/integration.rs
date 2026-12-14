@@ -1034,11 +1034,17 @@ chr3\t75\t.\tT\tC\t50\tPASS\t.\tGT:DP\t0/1:20
         // chr1:10 and chr2:50 match (TP=2), chr3:75 is B-only (1)
         .stdout(table_row("| ALL | 2 | 0 | 0 | 1 |"));
 
-    // 2) Fail-fast VEP cache check runs BEFORE opening nonexistent input VCFs
+    // 2) Fail-fast VEP cache check runs BEFORE opening nonexistent input VCFs. A missing cache
+    //    is installed automatically; an unrunnable builder makes that install fail without
+    //    touching the network.
     let missing_cache = dir.path().join("no_such_cache");
     let nonexistent_vcf = dir.path().join("does_not_exist.vcf");
     Command::cargo_bin("vcfcmp")
         .unwrap()
+        .env(
+            "VEP_CACHE_BUILDER",
+            dir.path().join("no_such_vep_cache_builder"),
+        )
         .args([
             "snpindel",
             "--fasta",
@@ -1057,7 +1063,9 @@ chr3\t75\t.\tT\tC\t50\tPASS\t.\tGT:DP\t0/1:20
         .failure()
         .stderr(predicate::str::contains(
             "VEP JSON transcript cache not found",
-        ));
+        ))
+        .stderr(predicate::str::contains("automatic installation failed"))
+        .stderr(predicate::str::contains("does_not_exist.vcf").not());
 
     // 3) Mid-stream bcftools norm failure (past initial pipe buffer) surfaces bcftools stderr (REF mismatch)
     let fa = dir.path().join("ref.fa");
@@ -3020,4 +3028,152 @@ chr1\t200\t.\tC\tT\t50\tPASS\tAF=0.04
     let cat = |pos: &str| rows.iter().find(|r| r["pos"] == pos).unwrap()["category"].clone();
     assert_eq!(cat("100"), "shared_pass");
     assert_eq!(cat("200"), "gt_mismatch");
+}
+
+#[test]
+fn test_echtvar_annotation_columns() {
+    let dir = tempdir().unwrap();
+    let fasta = dir.path().join("ref.fa");
+    let a_vcf = dir.path().join("a.vcf");
+    let b_vcf = dir.path().join("b.vcf");
+    let prefix = dir.path().join("out");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/echtvar/fixture.echtvar.zip");
+
+    write_fasta_with_patches(
+        &fasta,
+        &[
+            (
+                "chr1",
+                1000,
+                &[(10, "A"), (60, "ATG"), (120, "C"), (200, "G")],
+            ),
+            ("chr2", 1000, &[(15, "ACGTAC"), (30, "G")]),
+        ],
+    );
+    let header = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=1000>
+##contig=<ID=chr2,length=1000>
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+";
+    // The fixture (tests/data/echtvar/anno.vcf) holds chr1:10 A>G, chr1:60 ATG>A,
+    // chr1:120 C>T (no AF, FILTER=AC0), chr2:15 ACGTAC>A (a long variant) and chr2:30 G>C.
+    write_file(
+        &a_vcf,
+        &format!(
+            "{header}\
+chr1\t10\t.\tA\tG\t50\tPASS\t.\tGT\t0/1
+chr1\t60\t.\tATG\tA\t50\tPASS\t.\tGT\t0/1
+chr1\t120\t.\tC\tT\t50\tPASS\t.\tGT\t0/1
+chr1\t200\t.\tG\tA\t50\tPASS\t.\tGT\t0/1
+chr2\t15\t.\tACGTAC\tA\t50\tPASS\t.\tGT\t0/1
+chr2\t30\t.\tG\tT\t50\tPASS\t.\tGT\t0/1
+"
+        ),
+    );
+    write_file(
+        &b_vcf,
+        &format!("{header}chr1\t10\t.\tA\tG\t50\tPASS\t.\tGT\t0/1\n"),
+    );
+
+    Command::cargo_bin("vcfcmp")
+        .unwrap()
+        .args(["snpindel", "--fasta"])
+        .arg(&fasta)
+        .arg("--echtvar")
+        .arg(&fixture)
+        .arg("--prefix")
+        .arg(&prefix)
+        .arg(&a_vcf)
+        .arg(&b_vcf)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "echtvar: 4 of 6 looked-up variants have a value in",
+        ));
+
+    let (header, rows) = parse_tsv(&prefix.with_extension("variants.tsv"));
+    assert_eq!(&header[header.len() - 3..], ["fx_af", "fx_rs", "fx_filter"]);
+    let got: Vec<(String, String, String, String, String)> = rows
+        .iter()
+        .map(|r| {
+            (
+                format!("{}:{}:{}>{}", r["chrom"], r["pos"], r["ref"], r["alt"]),
+                r["category"].clone(),
+                r["fx_af"].clone(),
+                r["fx_rs"].clone(),
+                r["fx_filter"].clone(),
+            )
+        })
+        .collect();
+    let want = [
+        ("chr1:10:A>G", "shared_pass", "0.25", "100", "PASS"),
+        ("chr1:60:ATG>A", "a_only_pass", "0.001", "200", "PASS"),
+        ("chr1:120:C>T", "a_only_pass", ".", "300", "AC0"),
+        ("chr1:200:G>A", "a_only_pass", ".", ".", "."),
+        ("chr2:15:ACGTAC>A", "a_only_pass", "0.5", "400", "PASS"),
+        ("chr2:30:G>T", "a_only_pass", ".", ".", "."),
+    ];
+    let want: Vec<(String, String, String, String, String)> = want
+        .iter()
+        .map(|w| {
+            (
+                w.0.to_string(),
+                w.1.to_string(),
+                w.2.to_string(),
+                w.3.to_string(),
+                w.4.to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(got, want);
+
+    // A path that is not an echtvar archive fails before the VCFs are read.
+    Command::cargo_bin("vcfcmp")
+        .unwrap()
+        .args(["snpindel", "--fasta"])
+        .arg(&fasta)
+        .arg("--echtvar")
+        .arg(&a_vcf)
+        .arg(&a_vcf)
+        .arg(&b_vcf)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is not a zip archive"));
+
+    // An alias that reuses a built-in column name would shadow it for `vcfcmp report`.
+    let clash = fixture.with_file_name("clash.echtvar.zip");
+    Command::cargo_bin("vcfcmp")
+        .unwrap()
+        .args(["snpindel", "--fasta"])
+        .arg(&fasta)
+        .arg("--echtvar")
+        .arg(&clash)
+        .arg(&a_vcf)
+        .arg(&b_vcf)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("'a_vaf' in"))
+        .stderr(predicate::str::contains(
+            "clashes with a built-in variants.tsv column",
+        ));
+
+    // The same archive twice repeats every alias.
+    Command::cargo_bin("vcfcmp")
+        .unwrap()
+        .args(["snpindel", "--fasta"])
+        .arg(&fasta)
+        .arg("--echtvar")
+        .arg(&fixture)
+        .arg("--echtvar")
+        .arg(&fixture)
+        .arg(&a_vcf)
+        .arg(&b_vcf)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "appears in more than one --echtvar archive",
+        ));
 }

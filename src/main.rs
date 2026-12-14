@@ -1,6 +1,7 @@
 mod aggregate;
 mod cli;
 mod compare;
+mod echtvar;
 mod haplotype;
 mod homopolymer;
 mod html_report;
@@ -85,6 +86,13 @@ fn run_snpindel(args: SnpIndelArgs) -> Result<()> {
         )?)
     } else {
         None
+    };
+
+    // Open --echtvar archives up front so a bad path fails before the VCFs are read.
+    let mut echtvar = if args.echtvar.is_empty() {
+        None
+    } else {
+        Some(crate::echtvar::EchtvarAnnotator::open(&args.echtvar)?)
     };
 
     // Parse --vaf / --vaf-a / --vaf-b up front so invalid specs fail fast.
@@ -244,6 +252,9 @@ fn run_snpindel(args: SnpIndelArgs) -> Result<()> {
     if let Some(ref cfg) = vep_cfg {
         annotate_discordant(&mut result.discordant, cfg, args.include_filtered)?;
     }
+    if let Some(ref mut annotator) = echtvar {
+        annotator.annotate(&mut result.discordant, args.include_filtered)?;
+    }
 
     let meta = ReportMetadata {
         args: &args,
@@ -268,6 +279,7 @@ fn run_snpindel(args: SnpIndelArgs) -> Result<()> {
         &result,
         regions.is_some(),
         vep_cfg.is_some(),
+        echtvar.as_ref().map_or(&[], |e| e.columns()),
         args.include_filtered,
     )?;
 

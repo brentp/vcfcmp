@@ -1,3 +1,6 @@
 [submodule "third_party/vep-rs"]
 	path = third_party/vep-rs
 	url = https://github.com/natera-open-source/vep-rs.git
+[submodule "third_party/echtvar"]
+	path = third_party/echtvar
+	url = https://github.com/brentp/echtvar.git
