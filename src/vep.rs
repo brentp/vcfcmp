@@ -58,22 +58,28 @@ impl VepConfig {
             cache_root.join(species).join(&release_assembly),
         ];
 
-        let resolved_json_cache = candidates
-            .iter()
-            .find(|dir| dir.join("info.json").is_file() && dir.join("transcripts").is_dir())
-            .cloned()
-            .ok_or_else(|| {
-                let checked: Vec<String> = candidates
-                    .iter()
-                    .map(|p| format!("  - {}", p.display()))
-                    .collect();
-                anyhow::anyhow!(
-                    "VEP JSON transcript cache not found for '{species} {assembly}' (release {vep_release}). \
-                     Expected a directory containing `info.json` and `transcripts/`. Checked:\n{}\n\
-                     Pass --vep-cache-dir <DIR> or set $VEP_CACHE_DIR.",
-                    checked.join("\n")
-                )
-            })?;
+        let found = candidates.iter().find(|dir| is_json_cache(dir)).cloned();
+        let resolved_json_cache = match found {
+            Some(dir) => dir,
+            None => {
+                let target = cache_root.join(species).join(&release_assembly);
+                install_json_cache(species, canonical_asm, vep_release, &target).with_context(
+                    || {
+                        let checked: Vec<String> = candidates
+                            .iter()
+                            .map(|p| format!("  - {}", p.display()))
+                            .collect();
+                        format!(
+                            "VEP JSON transcript cache not found for '{species} {assembly}' (release {vep_release}) \
+                             and automatic installation failed. Checked:\n{}\n\
+                             Pass --vep-cache-dir <DIR> or set $VEP_CACHE_DIR to use an existing cache.",
+                            checked.join("\n")
+                        )
+                    },
+                )?;
+                target
+            }
+        };
 
         Ok(Self {
             assembly,
@@ -81,6 +87,97 @@ impl VepConfig {
             fasta: fasta.to_path_buf(),
         })
     }
+}
+
+fn is_json_cache(dir: &Path) -> bool {
+    dir.join("info.json").is_file() && dir.join("transcripts").is_dir()
+}
+
+/// Find the `vep-cache-builder` executable: `$VEP_CACHE_BUILDER`, next to the running
+/// `vcfcmp` binary, then `$PATH`.
+fn find_cache_builder() -> Option<PathBuf> {
+    if let Some(p) = env::var_os("VEP_CACHE_BUILDER").filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    let name = "vep-cache-builder";
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    env::var_os("PATH").and_then(|paths| {
+        env::split_paths(&paths)
+            .map(|d| d.join(name))
+            .find(|p| p.is_file())
+    })
+}
+
+/// Build a transcript-only JSON cache (GFF3 + protein FASTA downloaded from Ensembl) at
+/// `target` by running `vep-cache-builder`. Builds into a sibling `.partial` directory and
+/// renames it into place on success, so an interrupted build is never mistaken for a cache.
+fn install_json_cache(species: &str, assembly: &str, release: u32, target: &Path) -> Result<()> {
+    let builder = find_cache_builder().context(
+        "vep-cache-builder not found (looked at $VEP_CACHE_BUILDER, next to vcfcmp, and $PATH). Build it with:\n  \
+         cargo build --release --manifest-path third_party/vep-rs/Cargo.toml -p vep-cache-builder\n\
+         then put third_party/vep-rs/target/release/vep-cache-builder on $PATH or set $VEP_CACHE_BUILDER",
+    )?;
+
+    let parent = target
+        .parent()
+        .context("cache target directory has no parent")?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("Failed to create {}", parent.display()))?;
+    let mut partial = target.as_os_str().to_owned();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+
+    eprintln!(
+        "VEP cache for '{species} {assembly}' release {release} not found; building it at {} with {} \
+         (downloads the Ensembl GFF3 and protein FASTA)...",
+        target.display(),
+        builder.display()
+    );
+    let status = std::process::Command::new(&builder)
+        .arg("--species")
+        .arg(species)
+        .arg("--assembly")
+        .arg(assembly)
+        .arg("--release")
+        .arg(release.to_string())
+        .arg("--output-dir")
+        .arg(&partial)
+        // Without the core table dumps the builder needs the mitochondrion's codon table;
+        // Ensembl vertebrates name it `MT` and use the vertebrate mitochondrial code (2).
+        .arg("--codon-table")
+        .arg("MT=2")
+        .status()
+        .with_context(|| format!("Failed to run {}", builder.display()))?;
+    if !status.success() {
+        bail!(
+            "{} exited with {status}; partial output (reused by a retry) is in {}",
+            builder.display(),
+            partial.display()
+        );
+    }
+    if !is_json_cache(&partial) {
+        bail!(
+            "{} finished but {} has no `info.json` and `transcripts/`",
+            builder.display(),
+            partial.display()
+        );
+    }
+    std::fs::rename(&partial, target).with_context(|| {
+        format!(
+            "Failed to move {} to {}",
+            partial.display(),
+            target.display()
+        )
+    })?;
+    eprintln!("VEP cache installed at {}", target.display());
+    Ok(())
 }
 
 pub fn resolve_cache_dir(explicit: Option<&Path>) -> Result<PathBuf> {
