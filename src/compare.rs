@@ -81,6 +81,11 @@ impl Category {
         }
     }
 
+    /// Genotype-level true positive (counted in [`ContingencyCounts::tp`]).
+    pub fn is_tp(self) -> bool {
+        matches!(self, Category::SharedPass | Category::HapMatch)
+    }
+
     /// Whether this row is a discordant or haplotype-reconciled row that should receive
     /// expensive per-variant annotations (VEP and homopolymer distance; exact `shared_pass`
     /// matches are skipped to keep WGS runs fast).
@@ -403,9 +408,7 @@ impl ComparisonResult {
                     self.titv.b_pass.add(is_ti);
                 }
                 match row.category {
-                    Category::SharedPass | Category::HapMatch if ha => {
-                        self.titv.shared_pass.add(is_ti)
-                    }
+                    c if ha && c.is_tp() => self.titv.shared_pass.add(is_ti),
                     Category::AOnlyPass => self.titv.a_only_pass.add(is_ti),
                     Category::BOnlyPass => self.titv.b_only_pass.add(is_ti),
                     _ => {}

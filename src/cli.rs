@@ -59,7 +59,8 @@ impl VafBinArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct SnpIndelArgs {
-    /// Output file prefix (writes <prefix>.summary.md and <prefix>.variants.tsv)
+    /// Output file prefix (writes <prefix>.summary.md and <prefix>.variants.tsv, and with
+    /// --write-vcfs <prefix>/{tp,tp-baseline,fp,fn}.vcf.gz)
     #[arg(long, default_value = "vcfcmp")]
     pub prefix: String,
 
@@ -125,6 +126,15 @@ pub struct SnpIndelArgs {
     /// (they are always counted in the summary contingency table)
     #[arg(long)]
     pub include_filtered: bool,
+
+    /// Also write the input records split by outcome, like `rtg vcfeval`: <prefix>/tp-baseline.vcf.gz
+    /// and <prefix>/fn.vcf.gz from A (baseline), <prefix>/tp.vcf.gz and <prefix>/fp.vcf.gz from B
+    /// (calls), bgzipped and tabix-indexed. Records are unchanged (as split by --normalize).
+    /// Only PASS records are written; a call matches only with the same genotype (a genotype
+    /// mismatch goes to fn and fp), and a PASS call whose partner is filtered is unmatched.
+    /// Re-reads both inputs after the comparison
+    #[arg(long)]
+    pub write_vcfs: bool,
 
     /// Annotate discordant variants using vep-rs (requires --vep-cfg and --vep-release)
     #[arg(long, requires_all = ["vep_cfg", "vep_release"])]

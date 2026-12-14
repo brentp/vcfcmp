@@ -160,8 +160,8 @@ impl TypeVafGrid {
     pub fn all_types_bins(&self) -> Vec<BinCounts> {
         let n = self.by_type[0].len();
         let mut out = vec![BinCounts::default(); n];
-        for t in 0..4 {
-            for (dst, src) in out.iter_mut().zip(&self.by_type[t]) {
+        for bins in &self.by_type {
+            for (dst, src) in out.iter_mut().zip(bins) {
                 dst.add_assign(src);
             }
         }

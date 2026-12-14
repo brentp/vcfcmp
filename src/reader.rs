@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -67,8 +67,21 @@ pub struct VcfSource {
     vaf_spec: VafSpec,
     /// Keep sample records without a genotype as `GenotypeClass::Missing` (`--missing-gt vaf`).
     keep_missing_gt: bool,
-    /// Input path, for error messages.
-    label: String,
+    /// Open arguments, for [`VcfSource::replay`]; `path` also names the input in errors.
+    path: PathBuf,
+    fasta: PathBuf,
+    normalize: bool,
+    /// With [`VcfSource::enable_replay`] when normalizing or reading a pipe: PASS records read
+    /// are also written to [`tee_path`] in `replay` (closed at EOF).
+    tee: Option<bcf::Writer>,
+    /// Temporary directory holding the teed records; kept alive by the source
+    /// [`VcfSource::replay`] returns.
+    replay: Option<tempfile::TempDir>,
+    /// Records written to `tee`.
+    teed: u64,
+    /// In a replay of teed records: how many must be read back, to catch a truncated file
+    /// (closing `tee` on drop cannot report a failed final flush).
+    replay_expected: Option<u64>,
 }
 
 struct NormChild {
@@ -119,7 +132,13 @@ impl VcfSource {
             eof: false,
             vaf_spec,
             keep_missing_gt,
-            label: path.display().to_string(),
+            path: path.to_path_buf(),
+            fasta: fasta.to_path_buf(),
+            normalize,
+            tee: None,
+            replay: None,
+            teed: 0,
+            replay_expected: None,
         })
     }
 
@@ -195,8 +214,9 @@ impl VcfSource {
     /// Close the reader and reap `bcftools norm` (if normalizing), returning its label, exit
     /// status and trimmed stderr.
     fn reap_child(&mut self) -> Result<Option<(String, ExitStatus, String)>> {
-        // Close reader before waiting so the pipe closes cleanly.
+        // Close reader before waiting so the pipe closes cleanly; closing the tee flushes it.
         self.reader = None;
+        self.tee = None;
         let Some(mut norm) = self.child.take() else {
             return Ok(None);
         };
@@ -237,6 +257,136 @@ impl VcfSource {
         }
     }
 
+    /// Prepare [`VcfSource::replay`]. When normalizing, or when the input is not a regular file
+    /// (a pipe or `<(...)` cannot be reopened), PASS records read from now on are also written,
+    /// unchanged, to an uncompressed BCF in a temporary directory under `tmp_parent`, so the
+    /// replay need not reread the input or run `bcftools norm` again. Call before the first read.
+    pub fn enable_replay(&mut self, tmp_parent: &Path) -> Result<()> {
+        if !self.normalize && self.path.is_file() {
+            return Ok(());
+        }
+        let dir = tempfile::Builder::new()
+            .prefix(".vcfcmp-replay-")
+            .tempdir_in(tmp_parent)
+            .with_context(|| {
+                format!(
+                    "Failed to create a temporary directory in {}",
+                    tmp_parent.display()
+                )
+            })?;
+        let path = tee_path(&dir);
+        let header = bcf::Header::from_template(&self.header);
+        self.tee = Some(
+            bcf::Writer::from_path(&path, &header, true, bcf::Format::Bcf)
+                .with_context(|| format!("Failed to create {}", path.display()))?,
+        );
+        self.replay = Some(dir);
+        Ok(())
+    }
+
+    /// A fresh source over the same records, once this one is read to EOF: the PASS records
+    /// teed by [`VcfSource::enable_replay`] when normalizing or when the input can't be
+    /// reopened, otherwise the input reopened.
+    pub fn replay(mut self) -> Result<VcfSource> {
+        let replay = self.replay.take();
+        let (path, normalize, expected) = match &replay {
+            Some(dir) => (tee_path(dir), false, Some(self.teed)),
+            None => (self.path, self.normalize, None),
+        };
+        let mut src = VcfSource::open(
+            &path,
+            normalize,
+            &self.fasta,
+            self.vaf_spec,
+            self.keep_missing_gt,
+        )?;
+        src.replay_expected = expected;
+        src.replay = replay;
+        Ok(src)
+    }
+
+    /// Header of the stream being read (after `bcftools norm` when normalizing).
+    pub fn header(&self) -> &bcf::header::HeaderView {
+        &self.header
+    }
+
+    /// Stream every remaining record with the variant parsed from it, skipping the records
+    /// [`VcfSource::next_contig`] skips (non-carrier GTs, placeholder ALTs, ...). Does not check
+    /// contig grouping or deduplicate.
+    pub fn for_each_record(
+        &mut self,
+        sample_idx: Option<usize>,
+        mut f: impl FnMut(&str, &bcf::Record, &VariantRecord) -> Result<()>,
+    ) -> Result<()> {
+        let Some(reader) = self.reader.as_ref() else {
+            return Ok(());
+        };
+        let mut record = reader.empty_record();
+        let mut n = 0u64;
+        while let Some((chrom, var)) = self.read_parsed(&mut record, sample_idx)? {
+            f(&chrom, &record, &var)?;
+            n += 1;
+        }
+        if let Some(expected) = self.replay_expected
+            && n != expected
+        {
+            bail!(
+                "Read {n} of the {expected} records written to temporary file {} (is the disk full?)",
+                self.path.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// Read into `record` the next record that parses into a variant, returning its contig and
+    /// variant, or `None` at EOF after verifying `bcftools norm` exited cleanly. Tees PASS
+    /// records when replay is enabled.
+    fn read_parsed(
+        &mut self,
+        record: &mut bcf::Record,
+        sample_idx: Option<usize>,
+    ) -> Result<Option<(String, VariantRecord)>> {
+        loop {
+            let Some(reader) = self.reader.as_mut() else {
+                return Ok(None);
+            };
+            match reader.read(record) {
+                None => {
+                    self.eof = true;
+                    self.finish_clean()?;
+                    return Ok(None);
+                }
+                Some(Err(e)) => {
+                    self.eof = true;
+                    let err = anyhow::Error::new(e).context("Failed to read VCF/BCF record");
+                    return Err(self.read_failure(err));
+                }
+                Some(Ok(())) => {}
+            }
+            let Some(rid) = record.rid() else {
+                continue;
+            };
+            let chrom = String::from_utf8_lossy(
+                self.header
+                    .rid2name(rid)
+                    .with_context(|| format!("Unknown contig rid {rid}"))?,
+            )
+            .into_owned();
+            let Some(var) = self.parse_record(record, &chrom, sample_idx)? else {
+                continue;
+            };
+            if var.is_pass()
+                && let Some(writer) = self.tee.as_mut()
+            {
+                writer
+                    .write(record)
+                    .context("Failed to write a record to the temporary BCF")?;
+                self.teed += 1;
+            }
+            return Ok(Some((chrom, var)));
+        }
+    }
+
     /// Read the next contiguous contig block from this VCF/BCF source.
     /// Returns `Ok(None)` at EOF after verifying `bcftools norm` exited cleanly.
     /// Errors cleanly if records for an already-finished contig appear out of order.
@@ -267,43 +417,7 @@ impl VcfSource {
             }
         };
 
-        loop {
-            let next_res = {
-                let reader = self.reader.as_mut().expect("active reader");
-                reader.read(&mut record)
-            };
-
-            let Some(res) = next_res else {
-                // Clean EOF
-                self.eof = true;
-                self.finish_clean()?;
-                if let Some(chrom) = current_chrom {
-                    self.finished_contigs.insert(chrom.clone());
-                    return Ok(Some((chrom, contig_map)));
-                }
-                return Ok(None);
-            };
-
-            if let Err(e) = res {
-                self.eof = true;
-                let err = anyhow::Error::new(e).context("Failed to read VCF/BCF record");
-                return Err(self.read_failure(err));
-            }
-
-            let Some(rid) = record.rid() else {
-                continue;
-            };
-            let chrom = String::from_utf8_lossy(
-                self.header
-                    .rid2name(rid)
-                    .with_context(|| format!("Unknown contig rid {rid}"))?,
-            )
-            .into_owned();
-
-            let Some(var) = self.parse_record(&record, &chrom, sample_idx)? else {
-                continue;
-            };
-
+        while let Some((chrom, var)) = self.read_parsed(&mut record, sample_idx)? {
             match &current_chrom {
                 None => {
                     if self.finished_contigs.contains(&chrom) {
@@ -330,6 +444,13 @@ impl VcfSource {
                 }
             }
         }
+
+        // EOF
+        if let Some(chrom) = current_chrom {
+            self.finished_contigs.insert(chrom.clone());
+            return Ok(Some((chrom, contig_map)));
+        }
+        Ok(None)
     }
 
     /// Parse one record (spanning-deletion `*` and gVCF `<NON_REF>` / `<*>` placeholder ALTs are
@@ -373,7 +494,7 @@ impl VcfSource {
             anyhow::anyhow!(
                 "Multiallelic record in {} at {chrom}:{} (ALT={}): {reason}split multiallelics \
                  first with `--normalize` or `bcftools norm -m -any`",
-                self.label,
+                self.path.display(),
                 pos + 1,
                 alts.join(",")
             )
@@ -454,6 +575,11 @@ impl VcfSource {
     }
 }
 
+/// The BCF in a replay directory that [`VcfSource::enable_replay`] tees records to.
+fn tee_path(dir: &tempfile::TempDir) -> PathBuf {
+    dir.path().join("records.bcf")
+}
+
 fn insert_dedup(
     contig_map: &mut HashMap<VariantKey, VariantRecord>,
     var: VariantRecord,
@@ -465,7 +591,8 @@ fn insert_dedup(
         }
         Some(existing) => {
             *duplicates += 1;
-            // Prefer PASS over filtered; if tied, keep higher GQ.
+            // Prefer PASS over filtered; if tied, keep higher GQ. `split_vcf::write_side` picks
+            // the same record on its second pass; keep the two in step.
             let replace = (!existing.is_pass() && var.is_pass())
                 || (existing.is_pass() == var.is_pass() && var.gq > existing.gq);
             if replace {

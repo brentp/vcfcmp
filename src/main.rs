@@ -9,13 +9,14 @@ mod reader;
 mod reference;
 mod region;
 mod report;
+mod split_vcf;
 mod vaf;
 mod variant;
 mod vep;
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 
 use crate::aggregate::{aggregate_tsv_files, resolve_inputs};
@@ -130,6 +131,15 @@ fn run_snpindel(args: SnpIndelArgs) -> Result<()> {
         vaf_b.clone(),
         missing_gt_vaf.is_some(),
     )?;
+
+    // --write-vcfs replays both inputs after the comparison (see `VcfSource::enable_replay`).
+    let split_dir = args.write_vcfs.then(|| PathBuf::from(&args.prefix));
+    if let Some(dir) = &split_dir {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("Failed to create directory {}", dir.display()))?;
+        a_src.enable_replay(dir)?;
+        b_src.enable_replay(dir)?;
+    }
 
     let region_contigs: Option<Vec<String>> = regions
         .as_ref()
@@ -282,6 +292,27 @@ fn run_snpindel(args: SnpIndelArgs) -> Result<()> {
         echtvar.as_ref().map_or(&[], |e| e.columns()),
         args.include_filtered,
     )?;
+
+    if let Some(dir) = split_dir {
+        let counts = split_vcf::write_split_vcfs(
+            &dir,
+            &result,
+            a_src.replay()?,
+            a_sidx,
+            b_src.replay()?,
+            b_sidx,
+        )?;
+        let files: Vec<String> = split_vcf::NAMES
+            .iter()
+            .zip(counts)
+            .map(|(name, n)| format!("{name}.vcf.gz ({n})"))
+            .collect();
+        println!(
+            "\nWrote vcfeval-style VCFs to {}/: {}",
+            dir.display(),
+            files.join(", ")
+        );
+    }
 
     Ok(())
 }

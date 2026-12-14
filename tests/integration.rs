@@ -3177,3 +3177,174 @@ chr2\t30\t.\tG\tT\t50\tPASS\t.\tGT\t0/1
             "appears in more than one --echtvar archive",
         ));
 }
+
+/// Record lines of the bgzipped VCF `<dir>/<name>.vcf.gz`, asserting it is tabix-indexed.
+fn split_vcf_records(dir: &Path, name: &str) -> Vec<String> {
+    use std::io::Read;
+    let path = dir.join(format!("{name}.vcf.gz"));
+    assert!(
+        dir.join(format!("{name}.vcf.gz.tbi")).exists(),
+        "{name} is indexed"
+    );
+    let mut text = String::new();
+    flate2::read::MultiGzDecoder::new(File::open(&path).expect("open vcf.gz"))
+        .read_to_string(&mut text)
+        .expect("read vcf.gz");
+    text.lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// `CHROM:POS:REF:ALT` of each record in `<dir>/<name>.vcf.gz`.
+fn split_vcf_keys(dir: &Path, name: &str) -> Vec<String> {
+    split_vcf_records(dir, name)
+        .iter()
+        .map(|l| {
+            let c: Vec<&str> = l.split('\t').collect();
+            format!("{}:{}:{}:{}", c[0], c[1], c[3], c[4])
+        })
+        .collect()
+}
+
+#[test]
+fn test_write_vcfs_splits_like_vcfeval() {
+    let dir = tempdir().unwrap();
+    let a_vcf = dir.path().join("a.vcf");
+    let b_vcf = dir.path().join("b.vcf");
+    let header = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=1000>
+##FILTER=<ID=LowQual,Description=\"Low quality\">
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+";
+    // 10: exact TP. 20: GT mismatch -> fn + fp. 30: A PASS, B filtered -> fn only.
+    // 40: A filtered, B PASS -> fp only. 50: both filtered -> nowhere. 60/61: A-only / B-only.
+    // 90: 0/0 in A -> nowhere. 100+101 two SNPs in A vs one MNV in B -> haplotype TP.
+    // A repeats the record at 10, which is counted and written once. At 70 A has a filtered 0/1
+    // line then a PASS 1/1 line; the comparison keeps the PASS one (a TP against B), and so must
+    // the files.
+    write_file(
+        &a_vcf,
+        &format!(
+            "{header}\
+chr1\t10\trsA\tA\tG\t50\tPASS\t.\tGT:DP\t0/1:30
+chr1\t10\trsA\tA\tG\t50\tPASS\t.\tGT:DP\t0/1:30
+chr1\t20\t.\tC\tT\t50\t.\t.\tGT:DP\t0/1:25
+chr1\t30\t.\tG\tA\t50\tPASS\t.\tGT:DP\t0/1:20
+chr1\t40\t.\tT\tC\t50\tLowQual\t.\tGT:DP\t1/1:15
+chr1\t50\t.\tA\tT\t50\tLowQual\t.\tGT:DP\t0/1:10
+chr1\t60\t.\tATG\tA\t50\tPASS\t.\tGT:DP\t0/1:35
+chr1\t70\trsLow\tC\tT\t50\tLowQual\t.\tGT:DP\t0/1:12
+chr1\t70\trsPass\tC\tT\t50\tPASS\t.\tGT:DP\t1/1:40
+chr1\t90\t.\tC\tG\t50\tPASS\t.\tGT:DP\t0/0:30
+chr1\t100\t.\tT\tC\t50\tPASS\t.\tGT:DP\t1/1:30
+chr1\t101\t.\tA\tG\t50\tPASS\t.\tGT:DP\t1/1:30
+"
+        ),
+    );
+    write_file(
+        &b_vcf,
+        &format!(
+            "{header}\
+chr1\t10\trsB\tA\tG\t42\tPASS\t.\tGT:DP\t0|1:28
+chr1\t20\t.\tC\tT\t50\tPASS\t.\tGT:DP\t1/1:26
+chr1\t30\t.\tG\tA\t50\tLowQual\t.\tGT:DP\t0/1:18
+chr1\t40\t.\tT\tC\t50\tPASS\t.\tGT:DP\t1/1:22
+chr1\t50\t.\tA\tT\t50\tLowQual\t.\tGT:DP\t0/1:12
+chr1\t61\t.\tT\tC\t50\tPASS\t.\tGT:DP\t0/1:33
+chr1\t70\t.\tC\tT\t50\tPASS\t.\tGT:DP\t1/1:38
+chr1\t100\t.\tTA\tCG\t50\tPASS\t.\tGT:DP\t1/1:30
+"
+        ),
+    );
+    let fa = dir.path().join("ref.fa");
+    write_fasta_with_patches(
+        &fa,
+        &[(
+            "chr1",
+            200,
+            &[
+                (10, "A"),
+                (20, "C"),
+                (30, "G"),
+                (40, "T"),
+                (50, "A"),
+                (60, "ATG"),
+                (70, "C"),
+                (90, "C"),
+                (100, "TA"),
+            ],
+        )],
+    );
+
+    run_snpindel(dir.path(), "out", &["--write-vcfs"])
+        .success()
+        .stdout(predicate::str::contains("Wrote vcfeval-style VCFs"));
+
+    let out = dir.path().join("out");
+    let keys = |name: &str| split_vcf_keys(&out, name);
+    assert_eq!(
+        keys("tp-baseline"),
+        ["chr1:10:A:G", "chr1:70:C:T", "chr1:100:T:C", "chr1:101:A:G"]
+    );
+    assert_eq!(keys("fn"), ["chr1:20:C:T", "chr1:30:G:A", "chr1:60:ATG:A"]);
+    assert_eq!(keys("tp"), ["chr1:10:A:G", "chr1:70:C:T", "chr1:100:TA:CG"]);
+    assert_eq!(keys("fp"), ["chr1:20:C:T", "chr1:40:T:C", "chr1:61:T:C"]);
+
+    // Records are copied unchanged from their own input, with its header.
+    assert_eq!(
+        split_vcf_records(&out, "tp")[0],
+        "chr1\t10\trsB\tA\tG\t42\tPASS\t.\tGT:DP\t0|1:28"
+    );
+    let tp_baseline = split_vcf_records(&out, "tp-baseline");
+    assert!(tp_baseline[0].starts_with("chr1\t10\trsA\t"));
+    assert!(
+        tp_baseline[1].starts_with("chr1\t70\trsPass\t"),
+        "{}",
+        tp_baseline[1]
+    );
+
+    // With --normalize the files come from the normalized stream, kept from the comparison
+    // pass in a temporary BCF (removed afterwards) rather than a second `bcftools norm`.
+    run_snpindel(dir.path(), "norm", &["--write-vcfs", "--normalize"]).success();
+    let norm = dir.path().join("norm");
+    for name in ["tp-baseline", "fn", "tp", "fp"] {
+        assert_eq!(
+            split_vcf_keys(&norm, name),
+            keys(name),
+            "{name} with --normalize"
+        );
+    }
+    let leftovers: Vec<_> = fs::read_dir(&norm)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| !n.ends_with(".vcf.gz") && !n.ends_with(".vcf.gz.tbi"))
+        .collect();
+    assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+
+    // Piped inputs cannot be reopened, so their records are kept for the second pass too.
+    let bin = assert_cmd::cargo::cargo_bin("vcfcmp");
+    let status = StdCommand::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "'{}' snpindel --write-vcfs --prefix '{}' --fasta '{}' <(cat '{}') <(cat '{}') >/dev/null",
+            bin.display(),
+            dir.path().join("piped").display(),
+            fa.display(),
+            a_vcf.display(),
+            b_vcf.display()
+        ))
+        .status()
+        .expect("run bash");
+    assert!(status.success());
+    for name in ["tp-baseline", "fn", "tp", "fp"] {
+        assert_eq!(
+            split_vcf_keys(&dir.path().join("piped"), name),
+            keys(name),
+            "{name} from piped input"
+        );
+    }
+}
