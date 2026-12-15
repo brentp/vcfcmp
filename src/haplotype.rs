@@ -69,6 +69,12 @@ struct Edit {
     repl: Vec<u8>,
 }
 
+impl Edit {
+    fn is_indel(&self) -> bool {
+        self.repl.len() as u64 != self.end - self.start
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PreparedVar {
     var: HapVariant,
@@ -568,9 +574,8 @@ struct HapCursor {
     /// insertion at the same point cannot be ordered unambiguously, so it conflicts).
     last_ins: Option<u64>,
     /// VCF position of the last indel applied to this haplotype: a second indel at the same
-    /// position is an alternative allele and conflicts (see [`Edit`]). Not cleared by emitting
-    /// reference bases; positions only increase along a haplotype, so it only ever blocks an
-    /// equal position.
+    /// position is an alternative allele and conflicts (see [`Edit`]). Cleared in `run_layers` once
+    /// no remaining indel on this side can share the position, so synced states still merge.
     last_pos: Option<u64>,
 }
 
@@ -780,7 +785,7 @@ impl JointSearch<'_> {
     /// the haplotype already carries a record at the same VCF position.
     fn apply(cursors: &mut [HapCursor; 2], out: &mut [Vec<u8>; 2], mask: u8, edit: &Edit) -> bool {
         let is_ins = edit.start == edit.end;
-        let is_indel = edit.repl.len() as u64 != edit.end - edit.start;
+        let is_indel = edit.is_indel();
         for h in 0..2 {
             if mask & (1 << h) == 0 {
                 continue;
@@ -850,10 +855,38 @@ impl JointSearch<'_> {
             },
         )];
 
-        for item in items {
+        // Suffix minimum of `edit.pos` for remaining indels on each side; once no later indel can
+        // share `cur.last_pos`, clearing it lets synced states merge in `index`.
+        let mut min_indel_after = vec![(u64::MAX, u64::MAX); items.len()];
+        let (mut min_a, mut min_b) = (u64::MAX, u64::MAX);
+        for (slot, item) in min_indel_after.iter_mut().zip(items).rev() {
+            *slot = (min_a, min_b);
+            if let Some(i) = item.a
+                && self.prep_a[i].edit.is_indel()
+            {
+                min_a = min_a.min(self.prep_a[i].edit.pos);
+            }
+            if let Some(j) = item.b
+                && self.prep_b[j].edit.is_indel()
+            {
+                min_b = min_b.min(self.prep_b[j].edit.pos);
+            }
+        }
+
+        for (item, &(next_min_a, next_min_b)) in items.iter().zip(&min_indel_after) {
             let mut next: Vec<(StateKey, StateVal)> = Vec::with_capacity(layer.len() * 2);
             let mut index: HashMap<StateKey, usize> = HashMap::with_capacity(layer.len() * 2);
-            let mut push = |k: StateKey, v: StateVal| {
+            let mut push = |mut k: StateKey, v: StateVal| {
+                for cur in &mut k.a[..self.ploidy] {
+                    if cur.last_pos.is_some_and(|lp| lp < next_min_a) {
+                        cur.last_pos = None;
+                    }
+                }
+                for cur in &mut k.b[..self.ploidy] {
+                    if cur.last_pos.is_some_and(|lp| lp < next_min_b) {
+                        cur.last_pos = None;
+                    }
+                }
                 let k = self.canonical(k);
                 match index.get(&k) {
                     Some(&pos) => {
@@ -1498,6 +1531,21 @@ mod tests {
         let m = reconcile_cluster_with_ref(&a, &b, 100, &ref_seq).expect("dense cluster match");
         assert_eq!(m.a_ids.len(), 40);
         assert_eq!(m.b_ids.len(), 20);
+
+        // 20 het deletions in adjacent short runs (left- vs right-aligned): stale `last_pos`
+        // values must be cleared once past each position so synced states still merge.
+        let indel_ref: Vec<u8> = b"GAAA".repeat(25);
+        let mut ia = Vec::new();
+        let mut ib = Vec::new();
+        for k in 0..20u64 {
+            let p = 100 + 4 * k;
+            ia.push(hv(k as usize, p, "GA", "G", GenotypeClass::Het));
+            ib.push(hv(1000 + k as usize, p + 2, "AA", "A", GenotypeClass::Het));
+        }
+        let im = reconcile_cluster_with_ref(&ia, &ib, 100, &indel_ref)
+            .expect("dense indel cluster match");
+        assert_eq!(im.a_ids.len(), 20);
+        assert_eq!(im.b_ids.len(), 20);
     }
 
     #[test]
