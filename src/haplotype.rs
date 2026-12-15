@@ -54,10 +54,16 @@ pub struct HapVariant {
 }
 
 /// Minimal edit representation after stripping matching anchor prefix/suffix bases.
-/// Allows non-conflicting same-anchor edits such as `100:A>G` (`[100,101)->G`) + `100:A>AT` (`[101,101)->T`)
-/// to compose cleanly into `100:A>GT` (`[100,101)->GT`).
+///
+/// `pos` is the variant's (normalized) VCF position. Two indels at the same position are
+/// alternative alleles (e.g. a split multi-allelic site, or calls of different lengths in one
+/// homopolymer such as `100:G>GAA` and `100:GA>G`), so at most one of them is placed on any one
+/// haplotype; each may still be used on its own, and a het pair may sit on the two haplotypes.
+/// A SNP/MNV and an indel at the same anchor may still compose, as a complex event split into
+/// records does: `100:A>G` (`[100,101)->G`) + `100:A>AT` (`[101,101)->T`) = `100:A>GT`.
 #[derive(Debug, Clone)]
 struct Edit {
+    pos: u64,
     start: u64,
     end: u64,
     repl: Vec<u8>,
@@ -344,6 +350,7 @@ fn prepare_context(
                 PreparedVar {
                     var: v.clone(),
                     edit: Edit {
+                        pos: v.key.pos,
                         start,
                         end,
                         repl: repl.to_vec(),
@@ -387,6 +394,7 @@ fn prepare_one(
     Some(PreparedVar {
         var: v.clone(),
         edit: Edit {
+            pos: v.key.pos,
             start,
             end,
             repl: repl.to_vec(),
@@ -559,6 +567,11 @@ struct HapCursor {
     /// Set when the last applied edit was a pure insertion at this position (a second pure
     /// insertion at the same point cannot be ordered unambiguously, so it conflicts).
     last_ins: Option<u64>,
+    /// VCF position of the last indel applied to this haplotype: a second indel at the same
+    /// position is an alternative allele and conflicts (see [`Edit`]). Not cleared by emitting
+    /// reference bases; positions only increase along a haplotype, so it only ever blocks an
+    /// equal position.
+    last_pos: Option<u64>,
 }
 
 /// Emitted-but-unmatched sequence between one A haplotype and one B haplotype.
@@ -705,6 +718,7 @@ impl JointSearch<'_> {
         let c = HapCursor {
             pos: self.ref_start,
             last_ins: None,
+            last_pos: None,
         };
         let res = if self.ploidy == 1 {
             [[Some(Residue::synced()), None], [None, None]]
@@ -762,20 +776,28 @@ impl JointSearch<'_> {
         self.advance(k, &da, &db)
     }
 
-    /// Apply `edit` to the haplotypes in `mask`; returns `false` on an overlap conflict.
+    /// Apply `edit` to the haplotypes in `mask`; returns `false` on an overlap conflict or when
+    /// the haplotype already carries a record at the same VCF position.
     fn apply(cursors: &mut [HapCursor; 2], out: &mut [Vec<u8>; 2], mask: u8, edit: &Edit) -> bool {
         let is_ins = edit.start == edit.end;
+        let is_indel = edit.repl.len() as u64 != edit.end - edit.start;
         for h in 0..2 {
             if mask & (1 << h) == 0 {
                 continue;
             }
             let cur = &mut cursors[h];
-            if edit.start < cur.pos || (is_ins && cur.last_ins == Some(edit.start)) {
+            if edit.start < cur.pos
+                || (is_ins && cur.last_ins == Some(edit.start))
+                || (is_indel && cur.last_pos == Some(edit.pos))
+            {
                 return false;
             }
             out[h].extend_from_slice(&edit.repl);
             cur.pos = edit.end;
             cur.last_ins = if is_ins { Some(edit.start) } else { None };
+            if is_indel {
+                cur.last_pos = Some(edit.pos);
+            }
         }
         true
     }
@@ -1355,6 +1377,33 @@ mod tests {
             reconcile_cluster_with_ref(&a2, &b2, 100, ref_seq).expect("expected SNP+DEL match");
         assert_eq!(m2.a_ids, vec![0, 1]);
         assert_eq!(m2.b_ids, vec![10]);
+    }
+
+    #[test]
+    fn test_homopolymer_length_alleles_do_not_combine() {
+        // KMT2C 7:151919159: G + A x 11. -1 A and +2 A are other lengths of the run, not one
+        // haplotype that adds up to +1 A; each record can still match on its own. (A SNP and an
+        // indel at one anchor still compose: see test_snp_plus_indel_equals_complex_indel_same_anchor.)
+        let ref_seq = b"CGAAAAAAAAAAATC";
+        let plus1 = || hv(10, 101, "G", "GA", GenotypeClass::Het);
+        let a = vec![
+            hv(0, 101, "G", "GAA", GenotypeClass::Het),
+            hv(1, 101, "GA", "G", GenotypeClass::Het),
+        ];
+        assert_eq!(allele(&a, &[plus1()], 100, ref_seq), None);
+        assert_eq!(
+            reconcile_cluster_with_ref(&a, &[plus1()], 100, ref_seq),
+            None
+        );
+
+        // Not skipped: a lone +1 A among them matches the other side's +1 A at a shifted spot.
+        let a2 = vec![
+            hv(0, 101, "G", "GAA", GenotypeClass::Het),
+            hv(1, 101, "G", "GA", GenotypeClass::Het),
+        ];
+        let b2 = vec![hv(10, 105, "A", "AA", GenotypeClass::Het)];
+        let m2 = allele(&a2, &b2, 100, ref_seq).expect("+1 A matches +1 A");
+        assert_eq!((m2.a_ids, m2.b_ids), (vec![1], vec![10]));
     }
 
     #[test]
