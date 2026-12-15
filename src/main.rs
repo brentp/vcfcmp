@@ -111,6 +111,13 @@ fn run_snpindel(args: SnpIndelArgs) -> Result<()> {
         MissingGt::Skip => None,
         MissingGt::Vaf => Some(args.vaf_bins.to_bins()?),
     };
+    let r = args.dedup_vaf_ratio;
+    if r.is_nan() || (r != 0.0 && r < 1.0) {
+        anyhow::bail!(
+            "--dedup-vaf-ratio must be >= 1, or 0 to disable (got {})",
+            args.dedup_vaf_ratio
+        );
+    }
 
     // Open and index the reference FASTA up front (guarantees the .fai exists before the
     // optional parallel `bcftools norm` runs).
@@ -180,6 +187,7 @@ fn run_snpindel(args: SnpIndelArgs) -> Result<()> {
         homopolymer_min_len: args.homopolymer_min_len,
         include_filtered: args.include_filtered,
         missing_gt_vaf: missing_gt_vaf.as_ref(),
+        dedup_vaf_ratio: args.dedup_vaf_ratio,
     };
 
     // Stream and compare contig-by-contig so peak RAM is bounded to one contig at a time

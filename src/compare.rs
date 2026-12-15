@@ -495,6 +495,23 @@ pub struct CompareOptions<'a> {
     /// `Some` with `--missing-gt vaf`: wherever either side lacks a genotype, VAF agreement under
     /// these bins decides whether the calls match.
     pub missing_gt_vaf: Option<&'a VafBins>,
+    /// `--dedup-vaf-ratio`: within one VCF, calls are only collapsed as alternate representations
+    /// of one event when their VAFs agree (see [`vafs_compatible`]); `0` disables the check.
+    pub dedup_vaf_ratio: f64,
+}
+
+/// Two VAFs differing by at most this much always agree, however large their ratio.
+pub const DEDUP_VAF_ABS_SLACK: f64 = 0.05;
+
+/// Whether two VAFs of calls in one VCF can be the same event on one haplotype: the larger is at
+/// most `max_ratio` times the smaller, or they differ by at most [`DEDUP_VAF_ABS_SLACK`]
+/// (low VAFs are noisy). `max_ratio == 0` accepts everything.
+pub fn vafs_compatible(x: f64, y: f64, max_ratio: f64) -> bool {
+    if max_ratio == 0.0 {
+        return true;
+    }
+    let (lo, hi) = if x <= y { (x, y) } else { (y, x) };
+    hi - lo <= DEDUP_VAF_ABS_SLACK + 1e-9 || hi <= max_ratio * lo + 1e-9
 }
 
 /// Whether a pair of calls at the same allele agree: genotypes must be equal, unless
@@ -819,7 +836,15 @@ pub fn compare_contig(
     // Phase 3: Post-reconciliation duplicate resolution on each side independently.
     if let Some(seq) = seq {
         for (side_a, side_idx) in [(true, &a_idx), (false, &b_idx)] {
-            dedup_side_post_reconcile(chrom, seq, &mut rows, side_idx, &shared_pass, side_a);
+            dedup_side_post_reconcile(
+                chrom,
+                seq,
+                &mut rows,
+                side_idx,
+                &shared_pass,
+                side_a,
+                opts.dedup_vaf_ratio,
+            );
         }
     }
 
@@ -1357,21 +1382,54 @@ fn row_hvs(rows: &[ContigRow], ids: impl IntoIterator<Item = usize>) -> Vec<HapV
 }
 
 /// Per-side post-reconciliation deduplication state for a single contig.
+///
+/// Calls collapsed as one event written two ways sit on one haplotype, so they must show similar
+/// VAFs: a group is only collapsed when every pair of VAFs in it (the calls removed and the calls
+/// they are equivalent to) is [`vafs_compatible`]; a missing VAF counts as agreement. This keeps
+/// e.g. an MNV at VAF 0.41 apart from one of its SNPs called at 0.03 (other reads), and a +1 A at
+/// 0.33 apart from a -1 A and +2 A at 0.06/0.04, while an MNV and its SNPs at 0.19-0.29 collapse.
 struct SideDedup<'a> {
     chrom: &'a str,
     seq: &'a [u8],
     side_idx: &'a IntervalIndex<'a>,
     removed: HashSet<VariantKey>,
+    max_vaf_ratio: f64,
+    vafs: HashMap<&'a VariantKey, Option<f64>>,
 }
 
 impl<'a> SideDedup<'a> {
-    fn new(chrom: &'a str, seq: &'a [u8], side_idx: &'a IntervalIndex<'a>) -> Self {
+    fn new(
+        chrom: &'a str,
+        seq: &'a [u8],
+        side_idx: &'a IntervalIndex<'a>,
+        max_vaf_ratio: f64,
+    ) -> Self {
+        let vafs = side_idx
+            .records
+            .iter()
+            .map(|rec| (&rec.key, rec.vaf))
+            .collect();
         Self {
             chrom,
             seq,
             side_idx,
             removed: HashSet::new(),
+            max_vaf_ratio,
+            vafs,
         }
+    }
+
+    /// Whether every pair of VAFs among `keys` agrees (missing VAFs never disagree).
+    fn vafs_agree<'k>(&self, keys: impl IntoIterator<Item = &'k VariantKey>) -> bool {
+        let vafs: Vec<f64> = keys
+            .into_iter()
+            .filter_map(|k| self.vafs.get(k).copied().flatten())
+            .collect();
+        vafs.iter().enumerate().all(|(i, &x)| {
+            vafs[i + 1..]
+                .iter()
+                .all(|&y| vafs_compatible(x, y, self.max_vaf_ratio))
+        })
     }
 
     fn remove(&mut self, rows: &mut [ContigRow], i: usize) -> bool {
@@ -1488,7 +1546,15 @@ impl<'a> SideDedup<'a> {
                 let used: Vec<HapVariant> =
                     m.a_ids.iter().map(|&id| ref_vars[id].clone()).collect();
                 let cand = row_hvs(rows, m.b_ids);
-                for i in self.confirm_local(&used, &cand, pass_only) {
+                let confirmed = self.confirm_local(&used, &cand, pass_only);
+                let group = used
+                    .iter()
+                    .map(|v| &v.key)
+                    .chain(confirmed.iter().map(|&i| &rows[i].row.key));
+                if !self.vafs_agree(group) {
+                    continue;
+                }
+                for i in confirmed {
                     progressed |= self.remove(rows, i);
                 }
             }
@@ -1551,7 +1617,9 @@ impl<'a> SideDedup<'a> {
             .into_iter()
             .any(|m| {
                 let partner = row_hvs(rows, m.b_ids);
-                !self.confirm_local(&cand_hv, &partner, true).is_empty()
+                let group =
+                    std::iter::once(&rows[cand].row.key).chain(partner.iter().map(|v| &v.key));
+                self.vafs_agree(group) && !self.confirm_local(&cand_hv, &partner, true).is_empty()
             });
             if matched {
                 self.remove(rows, cand);
@@ -1568,6 +1636,7 @@ fn dedup_side_post_reconcile(
     side_idx: &IntervalIndex<'_>,
     shared_pass: &HashSet<VariantKey>,
     side_a: bool,
+    max_vaf_ratio: f64,
 ) {
     let (only_pass_cat, only_filt_cat) = if side_a {
         (Category::AOnlyPass, Category::AOnlyFilt)
@@ -1581,7 +1650,7 @@ fn dedup_side_post_reconcile(
             .collect()
     };
 
-    let mut dedup = SideDedup::new(chrom, seq, side_idx);
+    let mut dedup = SideDedup::new(chrom, seq, side_idx, max_vaf_ratio);
     let only_pass = collect_cat(only_pass_cat, rows);
     if !only_pass.is_empty() {
         let mut matched_pass = shared_pass.clone();
@@ -1667,5 +1736,26 @@ pub fn finalize_haplotype_report(result: &mut ComparisonResult) {
             oob.a,
             oob.b
         );
+    }
+}
+
+#[cfg(test)]
+mod dedup_vaf_tests {
+    use super::vafs_compatible;
+
+    #[test]
+    fn vaf_ratio_rule() {
+        // CBL complex indel and its pieces: one event.
+        assert!(vafs_compatible(0.1946, 0.292, 2.5));
+        // KMT2C: +1 A at 0.33 vs -1 A at 0.056 are different reads.
+        assert!(!vafs_compatible(0.333, 0.0564, 2.5));
+        // MNV at 0.41 vs one of its SNPs at 0.03.
+        assert!(!vafs_compatible(0.406, 0.0302, 2.5));
+        // Low VAFs within the absolute slack always agree.
+        assert!(vafs_compatible(0.02, 0.06, 2.5));
+        assert!(!vafs_compatible(0.02, 0.0701, 2.5));
+        // Exactly at the ratio agrees; 0 disables the check.
+        assert!(vafs_compatible(0.2, 0.5, 2.5));
+        assert!(vafs_compatible(0.01, 0.9, 0.0));
     }
 }

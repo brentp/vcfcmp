@@ -122,6 +122,13 @@ pub struct SnpIndelArgs {
     #[command(flatten)]
     pub vaf_bins: VafBinArgs,
 
+    /// Within one VCF, collapse calls that are one event written two ways (e.g. an MNV and its
+    /// SNPs) only when their VAFs agree: the larger at most this many times the smaller, or within
+    /// 0.05 of each other. Calls on one haplotype share a VAF; calls that do not are kept apart
+    /// (e.g. an MNV at 0.41 and one of its SNPs at 0.03). 0 disables the check
+    #[arg(long = "dedup-vaf-ratio", default_value_t = 2.5, value_name = "RATIO")]
+    pub dedup_vaf_ratio: f64,
+
     /// Also include filtered-only and both-filtered variants in <prefix>.variants.tsv
     /// (they are always counted in the summary contingency table)
     #[arg(long)]

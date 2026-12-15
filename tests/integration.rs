@@ -3348,3 +3348,89 @@ chr1\t100\t.\tTA\tCG\t50\tPASS\t.\tGT:DP\t1/1:30
         );
     }
 }
+
+#[test]
+fn test_self_dedup_requires_agreeing_vafs() {
+    // Within one VCF, an MNV next to the SNPs it is made of is one event written twice only if
+    // the calls sit on one haplotype, i.e. show the same VAF (under --vaf-bins + wiggle).
+    let dir = tempdir().unwrap();
+    let fasta = dir.path().join("ref.fa");
+    let a_vcf = dir.path().join("a.vcf");
+    let b_vcf = dir.path().join("b.vcf");
+    let prefix = dir.path().join("out");
+    write_fasta_with_patches(
+        &fasta,
+        &[("chr1", 1000, &[(101, "CG"), (301, "CG"), (501, "CG")])],
+    );
+    let header = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=1000>
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
+##FORMAT=<ID=AF,Number=A,Type=Float,Description=\"Allele frequency\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+";
+    // 101: MNV + SNPs, all unmatched, VAFs agree      -> MNV collapsed into the SNPs
+    // 301: MNV + SNPs, all unmatched, one SNP at 0.04 -> all three kept
+    // 501: MNV matched in B; A's SNPs at 0.45 / 0.04  -> SNPs kept as A-only (not collapsed)
+    write_file(
+        &a_vcf,
+        &format!(
+            "{header}\
+chr1\t101\t.\tC\tT\t50\tPASS\t.\tGT:AF\t0/1:0.45
+chr1\t101\t.\tCG\tTA\t50\tPASS\t.\tGT:AF\t0/1:0.42
+chr1\t102\t.\tG\tA\t50\tPASS\t.\tGT:AF\t0/1:0.40
+chr1\t301\t.\tC\tT\t50\tPASS\t.\tGT:AF\t0/1:0.45
+chr1\t301\t.\tCG\tTA\t50\tPASS\t.\tGT:AF\t0/1:0.42
+chr1\t302\t.\tG\tA\t50\tPASS\t.\tGT:AF\t0/1:0.04
+chr1\t501\t.\tC\tT\t50\tPASS\t.\tGT:AF\t0/1:0.45
+chr1\t501\t.\tCG\tTA\t50\tPASS\t.\tGT:AF\t0/1:0.42
+chr1\t502\t.\tG\tA\t50\tPASS\t.\tGT:AF\t0/1:0.04
+"
+        ),
+    );
+    write_file(
+        &b_vcf,
+        &format!("{header}chr1\t501\t.\tCG\tTA\t50\tPASS\t.\tGT:AF\t0/1:0.40\n"),
+    );
+
+    Command::cargo_bin("vcfcmp")
+        .unwrap()
+        .args(["snpindel", "--fasta"])
+        .arg(&fasta)
+        .arg("--prefix")
+        .arg(&prefix)
+        .arg(&a_vcf)
+        .arg(&b_vcf)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Deduplicated alternate representations:** A=1, B=0",
+        ));
+
+    let (_, rows) = parse_tsv(&prefix.with_extension("variants.tsv"));
+    let got: Vec<(String, String, String, String)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r["pos"].clone(),
+                r["ref"].clone(),
+                r["alt"].clone(),
+                r["category"].clone(),
+            )
+        })
+        .collect();
+    let want: Vec<(String, String, String, String)> = [
+        ("101", "C", "T", "a_only_pass"),
+        ("102", "G", "A", "a_only_pass"),
+        ("301", "C", "T", "a_only_pass"),
+        ("301", "CG", "TA", "a_only_pass"),
+        ("302", "G", "A", "a_only_pass"),
+        ("501", "C", "T", "a_only_pass"),
+        ("501", "CG", "TA", "shared_pass"),
+        ("502", "G", "A", "a_only_pass"),
+    ]
+    .iter()
+    .map(|w| (w.0.into(), w.1.into(), w.2.into(), w.3.into()))
+    .collect();
+    assert_eq!(got, want);
+}
