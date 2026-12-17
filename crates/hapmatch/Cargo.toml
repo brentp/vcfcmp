@@ -1,0 +1,17 @@
+[package]
+name = "hapmatch"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+readme = "README.md"
+description = "Local haplotype reconciliation and whole-contig variant comparison between two call sets"
+keywords = ["bioinformatics", "vcf", "haplotype", "genomics", "variant"]
+categories = ["science::bioinformatics"]
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[dependencies]
+rust-lapper = "2"
+serde = { version = "1", features = ["derive"], optional = true }

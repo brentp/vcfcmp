@@ -8,6 +8,7 @@ description = "Compare VCF/VCF.GZ/BCF files with genotype, filter, region-bounda
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 echtvar = { path = "third_party/echtvar", default-features = false }
+hapmatch = { path = "crates/hapmatch" }
 zip = { version = "0.6.4", default-features = false, features = ["deflate"] }
 flate2 = "1.0"
 rayon = "1.10"

@@ -1,4 +1,6 @@
 /target
+crates/hapmatch/target
+crates/hapmatch/Cargo.lock
 *.summary.md
 *.variants.tsv
 chr20.fa.gz
