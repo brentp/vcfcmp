@@ -1,6 +1,12 @@
 /target
 crates/hapmatch/target
 crates/hapmatch/Cargo.lock
+crates/hapmatch-py/target
+crates/hapmatch-py/Cargo.lock
+crates/hapmatch-py/python/hapmatch/*.so
+crates/hapmatch-py/python/hapmatch/*.pyd
+__pycache__/
+*.pyc
 *.summary.md
 *.variants.tsv
 chr20.fa.gz
